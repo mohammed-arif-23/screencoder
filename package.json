@@ -1,0 +1,24 @@
+{
+  "name": "screencoder",
+  "version": "1.0.0",
+  "description": "ScreenCoder - Sketch to Interface: A tool for converting sketches to responsive UI designs",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js",
+    "test": "node test/schema.test.js && node test/generator.test.js"
+  },
+  "keywords": [
+    "ui",
+    "design",
+    "sketch",
+    "generator",
+    "editor",
+    "canvas"
+  ],
+  "author": "",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
