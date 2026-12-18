@@ -93,7 +93,7 @@
    * overrides: { props?: {...}, style?: {...}, children?: [...] }
    */
   function createComponent(type, overrides) {
-    if (!TYPES[type]) {
+    if (typeof type !== 'string' || !Object.hasOwn(TYPES, type)) {
       throw new Error('Unknown component type: ' + type);
     }
     const def = TYPES[type];
@@ -144,7 +144,8 @@
   }
 
   function isValidSrc(v) {
-    if (typeof v !== 'string' || v === '') return true;
+    if (typeof v !== 'string' || v.length > 4096) return false;
+    if (v === '') return true;
     if (/^data:image\//.test(v)) return true;
     // Must be absolute URL (with protocol)
     if (!/^https?:\/\//i.test(v)) return false;
@@ -160,6 +161,10 @@
     // errors is passed by reference, mutating is fine
     if (value === undefined) {
       if (spec.required) errors.push(path + ': required property is missing');
+      return;
+    }
+    if (spec.enum && !spec.enum.includes(value)) {
+      errors.push(path + ': must be one of ' + spec.enum.join(', '));
       return;
     }
     if (spec.type === 'string') {
@@ -179,31 +184,38 @@
       if (!isValidColor(value)) errors.push(path + ': not a valid color (' + value + ')');
     } else if (spec.type === 'src') {
       if (!isValidSrc(value)) errors.push(path + ': not a valid image source');
-    } else if (spec.enum) {
-      if (spec.enum.indexOf(value) === -1) {
-        errors.push(path + ': must be one of ' + spec.enum.join(', '));
-      }
     }
   }
 
   /**
    * Validate a single component. Returns an array of error strings.
    */
-  function validateComponent(comp, path) {
+  function validateComponent(comp, path, depth = 0) {
     let errors = [];
     path = path || 'component';
 
-    if (!comp || typeof comp !== 'object') {
+    if (depth > 24) return [path + ': nesting is too deep'];
+
+    if (!comp || typeof comp !== 'object' || Array.isArray(comp)) {
       errors.push(path + ': component must be an object');
       return errors;
     }
     if (typeof comp.id !== 'string' || comp.id.length === 0) {
       errors.push(path + ': missing id');
     }
-    const def = TYPES[comp.type];
-    if (!def) {
-      errors.push(path + ': unknown type "' + comp.type + '"');
+    if (typeof comp.type !== 'string' || !Object.hasOwn(TYPES, comp.type)) {
+      const typeName = typeof comp.type === 'string' ? comp.type : typeof comp.type;
+      errors.push(path + ': unknown type "' + typeName + '"');
       return errors;
+    }
+
+    const def = TYPES[comp.type];
+    checkValue(comp.source, { type: 'string', max: 240 }, path + '.source', errors);
+    for (const key of ['props', 'style']) {
+      const value = comp[key];
+      if (value !== undefined && (!value || typeof value !== 'object' || Array.isArray(value))) {
+        errors.push(path + '.' + key + ': expected object');
+      }
     }
 
     // Props
@@ -240,15 +252,18 @@
     if (style.width !== '' && style.width !== undefined) {
       const w = String(style.width);
       if (!/^\d+(\.\d+)?(px|%)$/.test(w)) {
-        errors.push(path + '.style.width: must be like "240" (px) or "100%"');
+        errors.push(path + '.style.width: must be like "240px" or "100%"');
       }
     }
 
     // Children
+    if (comp.children !== undefined && !Array.isArray(comp.children)) {
+      errors.push(path + '.children: expected array');
+    }
     if (def.container) {
       const children = Array.isArray(comp.children) ? comp.children : [];
       children.forEach(function (child, i) {
-        errors = errors.concat(validateComponent(child, path + '.children[' + i + ']'));
+        errors = errors.concat(validateComponent(child, path + '.children[' + i + ']', depth + 1));
       });
     } else if (Array.isArray(comp.children) && comp.children.length > 0) {
       errors.push(path + ': type "' + comp.type + '" cannot have children');
@@ -279,18 +294,19 @@
       errors.push('screen.components: expected array');
       return { valid: false, errors: errors };
     }
-    const seen = {};
+    const seen = new Set();
     components.forEach(function (comp, i) {
       const errs = validateComponent(comp, 'screen.components[' + i + ']');
       errors = [].concat(errors, errs);
       // check duplicate ids
-      (function walk(c) {
-        if (c && c.id) {
-          if (seen[c.id]) errors.push('duplicate id "' + c.id + '"');
-          seen[c.id] = true;
+      (function walk(c, depth) {
+        if (!c || depth > 24) return;
+        if (typeof c.id === 'string') {
+          if (seen.has(c.id)) errors.push('duplicate id "' + c.id + '"');
+          seen.add(c.id);
         }
-        (c && c.children || []).forEach(walk);
-      })(comp);
+        if (Array.isArray(c.children)) c.children.forEach(child => walk(child, depth + 1));
+      })(comp, 0);
     });
     return { valid: errors.length === 0, errors: errors };
   }

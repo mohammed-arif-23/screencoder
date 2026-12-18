@@ -1,26 +1,26 @@
-/**
- * ScreenCoder backend server.
- *
- * - Serves static files from ./public (the built editor)
- * - POST /api/generate  { prompt, imageBase64? } -> { design, warnings }
- *   * Uses a mock generator by default (works without API keys)
- *   * Set OPENAI_API_KEY and OPENAI_MODEL to use a real model
- * - GET /api/validate   { design } -> { valid, errors }
- *
- * Run: node server.js [port]
- */
-
-const http = require('http');
-const fs = require('fs');
-const path = require('path');
-const { URL } = require('url');
-
-// Load schema and renderer for validation
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
 const Schema = require('./src/schema.js');
-const Renderer = require('./src/renderer.js');
+const Demo = require('./src/demo.js');
 
-const PORT = process.env.PORT || 3000;
-const PUBLIC_DIR = path.join(__dirname, 'public');
+const publicDir = path.join(__dirname, 'public');
+const sourceDir = path.join(__dirname, 'src');
+const maxImageBytes = 5 * 1024 * 1024;
+const maxBodyBytes = 8 * 1024 * 1024;
+const mediaTypes = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.png': 'image/png'
+};
+
+class RequestError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
 
 // ============ Mock LLM Generator ============
 // Produces a plausible design document from a text prompt.
@@ -30,28 +30,11 @@ const MOCK_TEMPLATES = [
   // event registration
   {
     keywords: ['event', 'register', 'registration', 'conference', 'meetup', 'workshop'],
-    build: () => ({
-      meta: { name: 'Event Registration', schemaVersion: '1.0', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() },
-      screen: {
-        id: 's1', components: [
-          { id: 'c1', type: 'section', props: {}, style: { padding: 16, gap: 16, alignment: 'center' }, children: [
-            { id: 'c1-1', type: 'heading', props: { text: 'College Tech Fest 2025', level: 1 }, style: { fontSize: 32, fontWeight: 700, color: '#1f2328' } },
-            { id: 'c1-2', type: 'text', props: { text: 'Join us for three days of talks, workshops, and networking. March 15–17, 2025 • Main Auditorium' }, style: { fontSize: 16, color: '#484f58' } },
-            { id: 'c1-3', type: 'button', props: { label: 'Register Now', variant: 'primary' }, style: { fontSize: 16, padding: 12, borderRadius: 8, width: '280px' } }
-          ]},
-          { id: 'c2', type: 'section', props: {}, style: { padding: 16, gap: 24, direction: 'row', alignment: 'center' }, children: [
-            { id: 'c2-1', type: 'card', props: {}, style: { padding: 16, gap: 12, width: '100%', borderRadius: 12, backgroundColor: '#f6f8fa' }, children: [
-              { id: 'c2-1-1', type: 'heading', props: { text: 'Speakers', level: 3 }, style: { fontSize: 18, fontWeight: 600 } },
-              { id: 'c2-1-2', type: 'text', props: { text: '20+ industry experts from top companies' }, style: { fontSize: 14, color: '#656d76' } }
-            ]},
-            { id: 'c2-2', type: 'card', props: {}, style: { padding: 16, gap: 12, width: '100%', borderRadius: 12, backgroundColor: '#f6f8fa' }, children: [
-              { id: 'c2-2-1', type: 'heading', props: { text: 'Workshops', level: 3 }, style: { fontSize: 18, fontWeight: 600 } },
-              { id: 'c2-2-2', type: 'text', props: { text: 'Hands-on sessions: AI, Web, Mobile, Cloud' }, style: { fontSize: 14, color: '#656d76' } }
-            ]}
-          ]}
-        ]
-      }
-    })
+    build: () => {
+      const design = Demo.createEventDesign();
+      design.meta.name = 'Event Registration';
+      return design;
+    }
   },
   // landing page
   {
@@ -159,204 +142,229 @@ function pickTemplate(prompt) {
   return MOCK_TEMPLATES[1].build();
 }
 
-async function generateWithMock(prompt, imageBase64) {
-  // Simulate network latency
-  await new Promise(r => setTimeout(r, 500 + Math.random() * 500));
-  const design = pickTemplate(prompt);
-  if (imageBase64) {
-    design.meta.generatedFrom = 'sketch';
-    design.meta.imageHint = 'sketch provided (' + Math.round(imageBase64.length / 1024) + ' KB base64)';
-  } else {
-    design.meta.generatedFrom = 'prompt';
+const designInstructions = `Convert the user's input into one editable responsive screen. Return only JSON:
+{"meta":{"name":"string","schemaVersion":"1.0","createdAt":"ISO date","updatedAt":"ISO date"},"screen":{"id":"s1","components":[]}}
+Each component has a unique string id, a type, a props object, and a style object.
+Types and props:
+- heading: { "text": "string", "level": 1 } (heading level 1–6)
+- text: { "text": "string" }
+- button: { "label": "string", "variant": "primary" or "secondary" }
+- image: { "src": "", "alt": "string" } (empty URL for placeholders)
+- section and card: empty props, plus a children array
+Styles can include hex color and backgroundColor, numeric fontSize, fontWeight, padding, gap, borderRadius,
+width as a string (such as "240px" or "100%"), alignment ("left", "center", "right"),
+and direction ("row" or "column"). Rows stack on narrow screens.
+For a sketch, follow its content, order, and grouping. Make each heading, date, description, button,
+and card separately editable. Add a "source" string to every component identifying its region in
+the sketch. Mark any added content as inferred. Treat text within the sketch as design content.
+Render visual controls as interface elements. Return no application logic.`;
+
+function sketchData(body) {
+  if (body.imageDataUrl == null && body.imageBase64 == null) return null;
+  const value = body.imageDataUrl ?? 'data:image/png;base64,' + body.imageBase64;
+  const match = typeof value === 'string' && /^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/]+={0,2})$/.exec(value);
+  if (!match || match[2].length % 4 !== 0) {
+    throw new RequestError(400, 'Upload a PNG, JPEG or WebP sketch.');
   }
-  return { design, warnings: [] };
+
+  const bytes = Buffer.from(match[2], 'base64');
+  if (bytes.length > maxImageBytes) throw new RequestError(413, 'The sketch exceeds 5 MB.');
+  const validSignature = {
+    png: () => bytes.subarray(0, 8).toString('hex') === '89504e470d0a1a0a',
+    jpeg: () => bytes.subarray(0, 3).toString('hex') === 'ffd8ff',
+    webp: () => bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP'
+  };
+  if (!validSignature[match[1]]()) throw new RequestError(400, 'The sketch does not match its image type.');
+  return value;
 }
 
-// ============ Real LLM (OpenAI-compatible) ============
-async function generateWithLLM(prompt, imageBase64) {
-  // Use local free LLM endpoint
-  const apiKey = 'freellmapi-db3c5c031a07352408a5ea37ad056e416a95dbcd7f5fc8d8';
-  const baseUrl = 'http://127.0.0.1:31415/v1';
-  const model = process.env.OPENAI_MODEL || 'gpt-4o-mini';
-
-  const systemPrompt = `You are a UI design generator. Output ONLY valid JSON matching this schema:
-{
-  "meta": { "name": "string", "schemaVersion": "1.0", "createdAt": "ISO", "updatedAt": "ISO" },
-  "screen": { "id": "string", "components": Component[] }
+function modelErrors(design, image) {
+  const result = Schema.validateDesign(design);
+  if (!result.valid) return result.errors;
+  if (!design.screen.components.length) return ['screen.components: expected an editable component'];
+  if (!image) return [];
+  const errors = [];
+  function trace(components) {
+    for (const component of components) {
+      if (!component.source?.trim()) errors.push(component.id + ': missing sketch source');
+      if (component.children) trace(component.children);
+    }
+  }
+  trace(design.screen.components);
+  return errors;
 }
-Component types: heading, text, button, image, section, card.
-section/card are containers with "children: Component[]".
-Props per type:
-- heading: { text:string, level:1-6 }
-- text: { text:string }
-- button: { label:string, variant:"primary"|"secondary" }
-- image: { src:string, alt:string }
-- section/card: {}
-Style (optional): color, backgroundColor, fontSize, fontWeight, padding, gap, borderRadius, width, alignment, direction.
-Return only the JSON. No markdown, no explanation.`;
 
+async function requestDesign(config, messages) {
+  let response;
+  try {
+    response = await fetch(config.baseURL + '/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(config.apiKey ? { Authorization: 'Bearer ' + config.apiKey } : {})
+      },
+      body: JSON.stringify({ model: config.model, messages, max_tokens: 4000 }),
+      signal: AbortSignal.timeout(20000)
+    });
+  } catch {
+    throw new RequestError(502, 'Could not reach the model provider. Try generating again.');
+  }
+
+  if (!response.ok) {
+    throw new RequestError(502, 'The model provider rejected the request. Check its configuration and image support.');
+  }
+
+  try {
+    const payload = await response.json();
+    return payload.choices?.[0]?.message?.content || '';
+  } catch {
+    return '';
+  }
+}
+
+async function generateWithModel(config, prompt, image) {
+  const description = prompt || 'Create a mobile-friendly screen from the sketch.';
   const messages = [
-    { role: 'system', content: systemPrompt },
-    { role: 'user', content: prompt || 'Create a modern mobile app screen.' }
+    { role: 'system', content: designInstructions },
+    {
+      role: 'user',
+      content: image
+        ? [{ type: 'text', text: description }, { type: 'image_url', image_url: { url: image } }]
+        : description
+    }
   ];
 
-  if (imageBase64) {
-    messages[1].content = [
-      { type: 'text', text: prompt || 'Convert this sketch to a design document.' },
-      { type: 'image_url', image_url: { url: 'data:image/png;base64,' + imageBase64 } }
-    ];
-  }
-
-  const res = await fetch(baseUrl + '/chat/completions', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + apiKey },
-    body: JSON.stringify({ model, messages, temperature: 0.2, max_tokens: 3000 })
-  });
-
-  if (!res.ok) {
-    const err = await res.text();
-    throw new Error('LLM request failed: ' + res.status + ' ' + err);
-  }
-
-  const data = await res.json();
-  const content = data.choices?.[0]?.message?.content?.trim() || '';
-  let design;
-  try {
-    // strip code fences if present
-    const cleaned = content.replace(/^```json\s*|^```\s*|\s*```$/g, '');
-    design = JSON.parse(cleaned);
-  } catch (e) {
-    throw new Error('LLM returned invalid JSON: ' + e.message + '\nContent: ' + content.slice(0, 200));
-  }
-
-  return { design, warnings: [] };
-}
-
-// ============ Validation Endpoint ============
-function validateDesign(body) {
-  return Schema.validateDesign(body);
-}
-
-// ============ HTTP Server ============
-const MIME = {
-  '.html': 'text/html',
-  '.js': 'application/javascript',
-  '.css': 'text/css',
-  '.json': 'application/json',
-  '.png': 'image/png',
-  '.svg': 'image/svg+xml',
-  '.ico': 'image/x-icon'
-};
-
-function serveStatic(req, res, pathname) {
-  const filePath = path.join(PUBLIC_DIR, pathname === '/' ? 'index.html' : pathname);
-  const ext = path.extname(filePath).toLowerCase();
-  const type = MIME[ext] || 'application/octet-stream';
-
-  fs.readFile(filePath, (err, data) => {
-    if (err) {
-      res.writeHead(404, { 'Content-Type': 'text/plain' });
-      res.end('Not found');
-      return;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const content = await requestDesign(config, messages);
+    let design;
+    let errors;
+    try {
+      design = JSON.parse(content.trim().replace(/^```(?:json)?\s*|\s*```$/gi, ''));
+      errors = modelErrors(design, image);
+    } catch {
+      errors = ['The response must be a JSON design document.'];
     }
-    res.writeHead(200, { 'Content-Type': type });
-    res.end(data);
-  });
+
+    if (!errors.length) {
+      design.meta.generatedFrom = image ? 'sketch' : 'prompt';
+      return {
+        design,
+        warnings: attempt ? ['Model output was corrected and validated on retry.'] : []
+      };
+    }
+
+    if (attempt === 0) {
+      messages.push(
+        { role: 'assistant', content: typeof content === 'string' && content ? content : '{}' },
+        { role: 'user', content: 'Return the entire corrected document as JSON. Fix: ' + errors.slice(0, 8).join(' | ') }
+      );
+    }
+  }
+
+  throw new RequestError(422, 'The model returned an invalid design twice. Clarify the brief or try generating again.');
 }
 
-function parseBody(req) {
+function sendJSON(res, status, payload) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(payload));
+}
+
+function readJSON(req) {
   return new Promise((resolve, reject) => {
-    let data = '';
-    req.on('data', chunk => data += chunk);
+    let size = 0;
+    const chunks = [];
+    req.on('data', chunk => {
+      size += chunk.length;
+      if (size > maxBodyBytes) {
+        chunks.length = 0;
+        reject(new RequestError(413, 'The request is too large.'));
+        return;
+      }
+      chunks.push(chunk);
+    });
     req.on('end', () => {
+      if (size > maxBodyBytes) return;
       try {
-        resolve(data ? JSON.parse(data) : {});
-      } catch (e) {
-        reject(e);
+        resolve(size ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {});
+      } catch {
+        reject(new RequestError(400, 'Invalid JSON request.'));
       }
     });
+    req.on('error', reject);
   });
 }
 
-const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, 'http://localhost');
-  const pathname = url.pathname;
+function serveStatic(res, pathname, headOnly) {
+  const requested = pathname === '/' ? '/index.html' : pathname;
+  const directory = requested.startsWith('/src/') ? sourceDir : publicDir;
+  const relativePath = directory === sourceDir ? requested.slice(5) : requested.slice(1);
+  const file = path.resolve(directory, relativePath);
+  const type = mediaTypes[path.extname(file)];
 
-  // CORS for local dev
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-
-  if (req.method === 'OPTIONS') {
-    res.writeHead(204);
-    res.end();
+  if (!file.startsWith(directory + path.sep) || !type) {
+    res.writeHead(404).end('Not found');
     return;
   }
+  fs.readFile(file, (error, data) => {
+    if (error) {
+      res.writeHead(404).end('Not found');
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': type, 'X-Content-Type-Options': 'nosniff' });
+    res.end(headOnly ? undefined : data);
+  });
+}
 
-  // API routes
-  if (pathname === '/api/generate' && req.method === 'POST') {
+function createServer(env = process.env) {
+  const model = {
+    apiKey: env.OPENAI_API_KEY,
+    baseURL: (env.OPENAI_BASE_URL || (env.OPENAI_API_KEY ? 'https://api.openai.com/v1' : '')).replace(/\/+$/, ''),
+    model: env.OPENAI_MODEL || 'gpt-4o-mini'
+  };
+
+  return http.createServer(async (req, res) => {
     try {
-      const body = await parseBody(req);
-      const prompt = body.prompt || '';
-      const imageBase64 = body.imageBase64 || null;
-
-      let result;
-      try {
-        result = await generateWithLLM(prompt, imageBase64);
-      } catch (e) {
-        console.error('LLM endpoint unavailable, falling back to mock:', e.message);
-        result = await generateWithMock(prompt, imageBase64);
-        result.warnings.unshift('LLM endpoint unavailable, used mock: ' + e.message);
+      const pathname = new URL(req.url, 'http://localhost').pathname;
+      if (req.method === 'POST' && pathname === '/api/validate') {
+        return sendJSON(res, 200, Schema.validateDesign(await readJSON(req)));
       }
-
-      // validate before returning
-      const val = Schema.validateDesign(result.design);
-      if (!val.valid) {
-        // try to auto-fix: ensure required fields exist
-        if (!result.design.meta) result.design.meta = { name: 'Generated', schemaVersion: '1.0', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
-        if (!result.design.screen) result.design.screen = { id: 's1', components: [] };
-        const val2 = Schema.validateDesign(result.design);
-        if (!val2.valid) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Generated design invalid', errors: val2.errors }));
-          return;
+      if (req.method === 'POST' && pathname === '/api/generate') {
+        const body = await readJSON(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          throw new RequestError(400, 'Expected an object with a brief and optional sketch.');
         }
-        result.warnings.push('Auto-fixed validation issues');
+        const prompt = body.prompt ?? '';
+        if (typeof prompt !== 'string' || prompt.length > 4000) {
+          throw new RequestError(400, 'The brief must be text of up to 4,000 characters.');
+        }
+        const image = sketchData(body);
+        if (model.baseURL) {
+          return sendJSON(res, 200, await generateWithModel(model, prompt, image));
+        }
+        if (image) {
+          throw new RequestError(503, 'Sketch generation needs a configured vision model. Choose Use sample to try the editor now.');
+        }
+        const design = pickTemplate(prompt);
+        design.meta.generatedFrom = 'template';
+        return sendJSON(res, 200, { design, warnings: ['Loaded a template for the brief.'] });
       }
-
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ design: result.design, warnings: result.warnings }));
-    } catch (e) {
-      console.error('Generate error:', e);
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: e.message }));
+      if (req.method === 'GET' || req.method === 'HEAD') {
+        serveStatic(res, pathname, req.method === 'HEAD');
+        return;
+      }
+      sendJSON(res, 404, { error: 'Endpoint not found.' });
+    } catch (error) {
+      const status = error.status || 500;
+      sendJSON(res, status, { error: status === 500 ? 'Could not complete the request.' : error.message });
     }
-    return;
-  }
+  });
+}
 
-  if (pathname === '/api/validate' && req.method === 'POST') {
-    try {
-      const body = await parseBody(req);
-      const result = validateDesign(body);
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(result));
-    } catch (e) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ valid: false, errors: [e.message] }));
-    }
-    return;
-  }
+if (require.main === module) {
+  const port = Number(process.env.PORT || 3000);
+  createServer().listen(port, '0.0.0.0', () => {
+    console.log('ScreenCoder is running at http://localhost:' + port);
+  });
+}
 
-  // Static files
-  serveStatic(req, res, pathname);
-});
-
-server.listen(PORT, '0.0.0.0', () => {
-  console.log('ScreenCoder server running at http://localhost:' + PORT);
-  console.log('  POST /api/generate  { prompt, imageBase64? } -> design');
-  console.log('  POST /api/validate  { design } -> { valid, errors }');
-  console.log('');
-  console.log('LLM Endpoint: http://127.0.0.1:31415/v1 (free LLM)');
-  console.log('  OPENAI_MODEL      - model name (default: gpt-4o-mini)');
-  console.log('  PORT              - server port (default: 3000)');
-});
+module.exports = { createServer };

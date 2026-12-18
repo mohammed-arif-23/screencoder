@@ -1,511 +1,572 @@
-/**
- * ScreenCoder editor (canvas + component list + inspector).
- *
- * - canvas: live preview in the middle, click to select
- * - left panel: component tree with drag-and-drop reorder
- * - right panel: property inspector for the selected component
- * - header: save/load (JSON + localStorage)
- *
- * All state lives in a single design document (src/schema.js).
- * Uses src/renderer.js for the canvas preview.
- */
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) {
-    module.exports = factory();
+    module.exports = factory(require('./schema.js'), require('./renderer.js'), require('./demo.js'));
   } else {
-    root.ScreenEditor = factory();
+    root.ScreenEditor = factory(root.ScreenSchema, root.ScreenRenderer, root.ScreenDemo);
   }
-})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
-  'use strict';
+})(globalThis, function (schema, renderer, demo) {
+  const storageKey = 'sc-design';
+  const imageTypes = ['image/png', 'image/jpeg', 'image/webp'];
 
-  const schema = (typeof ScreenSchema !== 'undefined')
-    ? ScreenSchema
-    : (typeof require !== 'undefined' ? require('./schema.js') : null);
-  const rendererLib = (typeof ScreenRenderer !== 'undefined')
-    ? ScreenRenderer
-    : (typeof require !== 'undefined' ? require('./renderer.js') : null);
+  function createEditor(root) {
+    root.innerHTML = `
+      <div class="workspace">
+        <header class="topbar">
+          <div class="brand"><span class="brand-mark" aria-hidden="true">✦</span>
+            <div><h1>DesignCraft AI</h1><span>ScreenCoder Studio</span></div>
+          </div>
+          <div class="project-title">
+            <strong id="project-name"></strong><span id="project-state"></span>
+          </div>
+          <div class="actions">
+            <button data-action="new">New</button>
+            <button data-action="reopen">Reopen saved</button>
+            <button class="primary" data-action="save">Save design</button>
+          </div>
+        </header>
 
-  const STATE_KEY = 'sc-design';
+        <div class="studio">
+          <aside class="sidebar" aria-label="Sketch and layers">
+            <section class="panel sketch-panel">
+              <h2>Sketch input</h2>
+              <div class="sketch"><img id="sketch-image" alt="Source sketch"><span id="sketch-caption"></span></div>
+              <div class="actions sketch-actions">
+                <button data-action="upload">Upload sketch</button>
+                <button data-action="sample">Use sample</button>
+              </div>
+              <input id="sketch-file" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+              <label for="prompt">Draft brief</label>
+              <textarea id="prompt" rows="3" maxlength="4000">Create a mobile-friendly college event registration page from the sketch.</textarea>
+              <button class="primary full" data-action="generate">Generate draft</button>
+            </section>
 
-  // CSS injected once
-  const EDITOR_CSS = `
-.sc-editor { display: grid; grid-template-columns: 260px 1fr 300px; grid-template-rows: 48px 1fr; height: 100vh; font-family: system-ui, -apple-system, sans-serif; font-size: 14px; color: #1f2328; background: #f6f8fa; }
-.sc-header { grid-column: 1 / 4; display: flex; align-items: center; justify-content: space-between; padding: 0 16px; background: #fff; border-bottom: 1px solid #d0d7de; }
-.sc-header h1 { font-size: 14px; font-weight: 600; margin: 0; }
-.sc-header .actions { display: flex; gap: 8px; }
-.sc-btn { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border: 1px solid #d0d7de; border-radius: 6px; background: #fff; color: #1f2328; font-size: 13px; cursor: pointer; }
-.sc-btn:hover { background: #f6f8fa; }
-.sc-btn.primary { background: #0969da; border-color: #0969da; color: #fff; }
-.sc-btn.primary:hover { background: #0860ca; }
-.sc-sidebar { display: flex; flex-direction: column; background: #fff; border-right: 1px solid #d0d7de; overflow: auto; }
-.sc-sidebar-header { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; border-bottom: 1px solid #d0d7de; font-weight: 600; }
-.sc-tree { flex: 1; padding: 8px; overflow: auto; }
-.sc-tree-item { padding: 8px 10px; border-radius: 6px; cursor: pointer; user-select: none; }
-.sc-tree-item:hover { background: #f6f8fa; }
-.sc-tree-item.selected { background: #dbeafe; outline: 1px solid #93c5fd; }
-.sc-tree-item-header { display: flex; align-items: center; gap: 8px; }
-.sc-tree-icon { display: flex; align-items: center; justify-content: center; width: 18px; height: 18px; color: #656d76; }
-.sc-tree-children { margin-left: 16px; border-left: 1px solid #d0d7de; padding-left: 8px; }
-.sc-tree-child { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-radius: 4px; font-size: 13px; cursor: pointer; }
-.sc-tree-child:hover { background: #f6f8fa; }
-.sc-tree-child.selected { background: #dbeafe; }
-.sc-add-zone { padding: 8px; }
-.sc-add-btn { width: 100%; display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 6px; border: 1px dashed #d0d7de; border-radius: 6px; background: transparent; color: #656d76; font-size: 13px; cursor: pointer; }
-.sc-add-btn:hover { background: #f6f8fa; border-color: #93c5fd; color: #0969da; }
-.sc-canvas-area { display: flex; flex-direction: column; background: #fff; overflow: auto; }
-.sc-canvas-toolbar { display: flex; align-items: center; gap: 8px; padding: 8px 16px; border-bottom: 1px solid #d0d7de; background: #fafbfc; }
-.sc-size-btn { display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border: 1px solid #d0d7de; border-radius: 6px; background: #fff; color: #1f2328; font-size: 12px; cursor: pointer; }
-.sc-size-btn.active { background: #0969da; border-color: #0969da; color: #fff; }
-.sc-canvas { flex: 1; padding: 24px; display: flex; justify-content: center; align-items: flex-start; }
-.sc-frame { position: relative; background: #fff; border: 1px solid #d0d7de; border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,0.08); overflow: hidden; }
-.sc-frame.mobile { width: 375px; }
-.sc-frame.desktop { width: 100%; max-width: 1000px; }
-.sc-frame-inner { min-height: 600px; }
-.sc-inspector { background: #fff; border-left: 1px solid #d0d7de; display: flex; flex-direction: column; overflow: auto; }
-.sc-inspector-header { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; border-bottom: 1px solid #d0d7de; font-weight: 600; }
-.sc-inspector-content { flex: 1; padding: 16px; overflow: auto; }
-.sc-prop { margin-bottom: 16px; }
-.sc-prop label { display: block; font-size: 12px; font-weight: 600; color: #656d76; margin-bottom: 4px; }
-.sc-prop input[type=text], .sc-prop input[type=number], .sc-prop input[type=url], .sc-prop select { width: 100%; padding: 6px 10px; border: 1px solid #d0d7de; border-radius: 6px; font-size: 13px; box-sizing: border-box; }
-.sc-prop input[type=color] { width: 100%; height: 32px; border: 1px solid #d0d7de; border-radius: 6px; cursor: pointer; padding: 2px; }
-.sc-prop-row { display: flex; align-items: center; gap: 8px; }
-.sc-empty { text-align: center; color: #8b949e; padding: 40px; font-size: 14px; }
-.sc-empty svg { width: 48px; height: 48px; margin-bottom: 12px; opacity: 0.5; }
-.sc-el { box-sizing: border-box; }
-.sc-stack { display: flex; flex-direction: column; }
-.sc-page { display: flex; flex-direction: column; gap: 24px; padding: 24px; width: 100%; box-sizing: border-box; }
-.sc-card { border: 1px solid #d0d7de; border-radius: 8px; padding: 16px; }
-.sc-section { }
-.sc-heading { margin: 0; }
-.sc-text { margin: 0; line-height: 1.5; }
-.sc-button { display: inline-flex; align-items: center; justify-content: center; border: none; cursor: pointer; font-weight: 500; }
-.sc-btn-primary { background: #0969da; color: #fff; border: 1px solid #0969da; border-radius: 6px; }
-.sc-btn-secondary { background: #fff; color: #0969da; border: 1px solid #0969da; border-radius: 6px; }
-.sc-image { margin: 0; }
-.sc-image img { display: block; max-width: 100%; height: auto; }
-.sc-image-placeholder { background: #f6f8fa; border: 1px dashed #d0d7de; border-radius: 8px; min-height: 120px; display: flex; align-items: center; justify-content: center; color: #8b949e; }
-.sc-unknown { padding: 8px; background: #fff8c5; border: 1px solid #d29922; border-radius: 4px; font-size: 12px; color: #9a6700; }
-`;
+            <section class="panel">
+              <h2>Layers</h2>
+              <div id="layers"></div>
+              <form id="add-component" class="add-component">
+                <select aria-label="Component type" name="type"></select>
+                <button type="submit">Add</button>
+              </form>
+            </section>
+          </aside>
 
-  function injectCSS() {
-    if (typeof document === 'undefined') return;
-    if (document.getElementById('sc-editor-css')) return;
-    const style = document.createElement('style');
-    style.id = 'sc-editor-css';
-    style.textContent = EDITOR_CSS;
-    document.head.appendChild(style);
-  }
+          <main class="workbench">
+            <div class="canvas-tools">
+              <div class="segmented" role="group" aria-label="Canvas mode">
+                <button data-mode="edit" aria-pressed="true">Edit</button>
+                <button data-mode="preview" aria-pressed="false">Preview</button>
+              </div>
+              <div class="width-tools" role="group" aria-label="Preview width">
+                <div class="segmented">
+                  <button data-width="900" aria-pressed="true">Desktop</button>
+                  <button data-width="375" aria-pressed="false">Mobile</button>
+                </div>
+                <label class="width-value"><input aria-label="Preview width in pixels" type="number" min="280" max="1440" value="900"> px</label>
+              </div>
+            </div>
+            <div class="stage" id="stage">
+              <div id="frame-label" class="frame-label"></div>
+              <div id="frame" class="frame"></div>
+            </div>
+            <p class="status" id="status" role="status"></p>
+          </main>
 
-  function createEditor(rootEl) {
-    if (!rootEl) throw new Error('root element required');
-    injectCSS();
+          <aside class="inspector panel" aria-label="Component properties">
+            <h2>Inspector</h2>
+            <div id="properties"></div>
+            <div class="file-actions actions">
+              <button data-action="import">Import JSON</button>
+              <button data-action="export">Export JSON</button>
+              <input id="design-file" type="file" accept=".json,application/json" hidden>
+            </div>
+          </aside>
+        </div>
+      </div>
+    `;
 
-    const Schema = schema;
-    const Renderer = rendererLib;
+    const get = selector => root.querySelector(selector);
+    const frame = get('#frame');
+    const stage = get('#stage');
+    const layers = get('#layers');
+    const properties = get('#properties');
+    const status = get('#status');
+    const widthInput = get('.width-value input');
+    const sketchImage = get('#sketch-image');
+    const sketchCaption = get('#sketch-caption');
+    const generateButton = get('[data-action="generate"]');
+    const sketchFileInput = get('#sketch-file');
+    const jsonFileInput = get('#design-file');
+    const componentPicker = get('#add-component select');
+    const render = renderer.makeRenderer(document);
 
-    let design = null;
+    let design = demo.createEventDesign();
     let selectedId = null;
-    let screenWidth = 'mobile';
+    let width = 900;
+    let mode = 'edit';
+    let dirty = false;
+    let revision = 0;
+    let sketchFile = null;
+    let sketchObjectUrl = null;
+    let generating = false;
 
-    const renderer = Renderer.makeRenderer(document);
+    for (const [type, def] of Object.entries(schema.TYPES)) {
+      componentPicker.add(new Option(def.label, type));
+    }
 
-    rootEl.innerHTML = `
-<div class="sc-editor">
-  <header class="sc-header">
-    <h1>ScreenCoder</h1>
-    <div class="actions">
-      <button class="sc-btn" data-action="new">New</button>
-      <button class="sc-btn" data-action="save">Save JSON</button>
-      <button class="sc-btn" data-action="load">Load JSON</button>
-      <input type="file" id="sc-load-file" accept=".json" style="display:none" />
-    </div>
-  </header>
+    function notify(message, error = false) {
+      status.textContent = message;
+      status.dataset.error = String(error);
+    }
 
-  <aside class="sc-sidebar">
-    <div class="sc-sidebar-header">
-      <span>Components</span>
-      <button class="sc-btn sc-btn-primary" data-action="add-section" style="padding:4px 10px;font-size:12px">+ Section</button>
-    </div>
-    <div class="sc-tree" id="sc-tree"></div>
-  </aside>
+    function readSaved() {
+      const json = localStorage.getItem(storageKey);
+      return json ? parseDesign(json) : null;
+    }
 
-  <main class="sc-canvas-area">
-    <div class="sc-canvas-toolbar">
-      <button class="sc-size-btn active" data-width="mobile">Mobile (375)</button>
-      <button class="sc-size-btn" data-width="desktop">Desktop (max 1000)</button>
-    </div>
-    <div class="sc-canvas">
-      <div class="sc-frame mobile" id="sc-frame">
-        <div class="sc-frame-inner" id="sc-frame-inner"></div>
-      </div>
-    </div>
-  </main>
+    function parseDesign(json) {
+      const parsed = JSON.parse(json);
+      const result = schema.validateDesign(parsed);
+      if (!result.valid) throw new Error(result.errors[0]);
+      return parsed;
+    }
 
-  <aside class="sc-inspector">
-    <div class="sc-inspector-header">
-      <span>Properties</span>
-      <button class="sc-btn" data-action="close-inspector" style="padding:2px 8px">×</button>
-    </div>
-    <div class="sc-inspector-content" id="sc-inspector-content">
-      <div class="sc-empty">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
-        Select a component to edit
-      </div>
-    </div>
-  </aside>
-</div>
-`;
-
-    const treeEl = rootEl.querySelector('#sc-tree');
-    const frameEl = rootEl.querySelector('#sc-frame');
-    const frameInnerEl = rootEl.querySelector('#sc-frame-inner');
-    const inspectorEl = rootEl.querySelector('#sc-inspector-content');
-    const loadFileEl = rootEl.querySelector('#sc-load-file');
-
-    // initial load
-    const saved = localStorage.getItem(STATE_KEY);
-    if (saved) {
-      try {
-        design = JSON.parse(saved);
-      } catch (e) {
-        design = Schema.createDesign('Untitled');
-      }
-    } else {
-      design = Schema.createDesign('Untitled');
+    function updateProject() {
+      get('#project-name').textContent = design.meta.name;
+      get('#project-state').textContent = dirty ? 'Unsaved changes' : '';
+      get('#frame-label').textContent = design.meta.name + ' · ' + width + ' px';
     }
 
     function save() {
-      design.meta.updatedAt = new Date().toISOString();
-      localStorage.setItem(STATE_KEY, JSON.stringify(design));
-    }
-
-    function refresh() {
-      renderTree();
-      renderCanvas();
-      renderInspector();
-    }
-
-    function renderCanvas() {
-      const frame = frameEl;
-      frame.className = 'sc-frame ' + screenWidth;
-      renderer.renderPage(design, frameInnerEl);
-      // attach click-to-select on rendered elements
-      frameInnerEl.querySelectorAll('.sc-el').forEach(el => {
-        const compId = el.dataset.scId;
-        if (compId) {
-          el.addEventListener('click', e => {
-            e.stopPropagation();
-            select(compId);
-          });
-        }
-      });
-    }
-
-    function renderTree() {
-      treeEl.innerHTML = '';
-      if (!design || !design.screen) return;
-
-      function walk(children, parentEl) {
-        children.forEach((comp, idx) => {
-          const item = document.createElement('div');
-          item.className = 'sc-tree-item' + (selectedId === comp.id ? ' selected' : '');
-          item.dataset.id = comp.id;
-
-          const header = document.createElement('div');
-          header.className = 'sc-tree-item-header';
-          header.innerHTML = '<span class="sc-tree-icon">' + iconForType(comp.type) + '</span><span>' + labelForComp(comp) + '</span>';
-          header.addEventListener('click', e => {
-            e.stopPropagation();
-            select(comp.id);
-          });
-
-          item.appendChild(header);
-
-          if (Schema.isContainer(comp.type) && Array.isArray(comp.children) && comp.children.length) {
-            const childWrap = document.createElement('div');
-            childWrap.className = 'sc-tree-children';
-            comp.children.forEach((child, ci) => {
-              const childEl = document.createElement('div');
-              childEl.className = 'sc-tree-child' + (selectedId === child.id ? ' selected' : '');
-              childEl.dataset.id = child.id;
-              childEl.innerHTML = '<span class="sc-tree-icon">' + iconForType(child.type) + '</span><span>' + labelForComp(child) + '</span>';
-              childEl.addEventListener('click', e => {
-                e.stopPropagation();
-                select(child.id);
-              });
-              childWrap.appendChild(childEl);
-            });
-            item.appendChild(childWrap);
-          }
-
-          // delete button for top-level items
-          const del = document.createElement('button');
-          del.className = 'sc-btn';
-          del.style.cssText = 'margin-left:auto;padding:2px 6px;font-size:11px;';
-          del.textContent = '×';
-          del.addEventListener('click', e => {
-            e.stopPropagation();
-            if (confirm('Delete this component?')) deleteComponent(comp.id);
-          });
-          header.appendChild(del);
-
-          // add zone for containers
-          if (Schema.isContainer(comp.type)) {
-            const addZone = document.createElement('div');
-            addZone.className = 'sc-add-zone';
-            addZone.innerHTML = '<button class="sc-add-btn" data-parent="' + comp.id + '">+ Add Component</button>';
-            addZone.querySelector('button').addEventListener('click', e => {
-              e.stopPropagation();
-              showAddDialog(comp.id);
-            });
-            item.appendChild(addZone);
-          }
-
-          parentEl.appendChild(item);
-        });
-      }
-
-      walk(design.screen.components, treeEl);
-    }
-
-    function iconForType(type) {
-      switch (type) {
-        case 'section': return '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/></svg>';
-        case 'card': return '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/></svg>';
-        case 'heading': return '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 12h16"/><path d="M12 4v16"/></svg>';
-        case 'text': return '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 7 4 4 20 4 20 7"/><line x1="9" y1="20" x2="15" y2="20"/></svg>';
-        case 'button': return '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="8" width="16" height="8" rx="2"/></svg>';
-        case 'image': return '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/></svg>';
-        default: return '';
+      try {
+        const savedAt = new Date().toISOString();
+        localStorage.setItem(storageKey, JSON.stringify({
+          ...design, meta: { ...design.meta, updatedAt: savedAt }
+        }));
+        design.meta.updatedAt = savedAt;
+        dirty = false;
+        updateProject();
+        notify('Design saved in this browser.');
+      } catch {
+        notify('Browser storage is unavailable. Export JSON to keep a copy.', true);
       }
     }
 
-    function labelForComp(comp) {
-      if (comp.props && comp.props.text) return comp.props.text.slice(0, 30) + (comp.props.text.length > 30 ? '…' : '');
-      if (comp.props && comp.props.label) return comp.props.label.slice(0, 30) + (comp.props.label.length > 30 ? '…' : '');
-      if (comp.props && comp.props.alt) return 'Image: ' + comp.props.alt.slice(0, 20);
-      return comp.type;
-    }
-
-    function select(id) {
-      selectedId = id;
+    function replaceDesign(next, modified = true) {
+      design = next;
+      selectedId = null;
+      dirty = modified;
+      revision += 1;
       refresh();
     }
 
-    function findComponentAndParent(id) {
-      return Schema.findComponent(design, id);
+    function changed() {
+      dirty = true;
+      revision += 1;
+      refresh();
     }
 
-    function deleteComponent(id) {
-      const res = findComponentAndParent(id);
-      if (res) {
-        if (res.parent) {
-          const idx = res.parent.children.indexOf(res.component);
-          if (idx >= 0) res.parent.children.splice(idx, 1);
-        } else {
-          const idx = design.screen.components.indexOf(res.component);
-          if (idx >= 0) design.screen.components.splice(idx, 1);
+    function mayReplace() {
+      return !dirty || window.confirm('Replace the current unsaved design?');
+    }
+
+    function labelFor(component) {
+      if (component.type === 'card') {
+        const heading = component.children?.find(child => child.type === 'heading');
+        if (heading?.props?.text) return heading.props.text;
+      }
+      return component.props?.text || component.props?.label || component.props?.alt ||
+        schema.TYPES[component.type].label;
+    }
+
+    function fitFrame() {
+      const available = stage.clientWidth - 32;
+      // Keep desktop layout widths intact while fitting the canvas into the workspace.
+      frame.style.zoom = String(Math.min(1, Math.max(0.25, available / width)));
+    }
+
+    function renderCanvas() {
+      frame.style.width = width + 'px';
+      frame.dataset.mode = mode;
+      render.renderPage(design, frame);
+      for (const element of frame.querySelectorAll('[data-sc-id]')) {
+        element.classList.toggle('selected', mode === 'edit' && element.dataset.scId === selectedId);
+      }
+      fitFrame();
+    }
+
+    function select(id, focusSource) {
+      selectedId = id;
+      renderCanvas();
+      renderLayers();
+      renderInspector();
+      if (focusSource === 'layer') {
+        Array.from(layers.querySelectorAll('button')).find(button => button.dataset.id === id)?.focus();
+      }
+      if (focusSource === 'canvas') {
+        Array.from(frame.querySelectorAll('[data-sc-id]')).find(element => element.dataset.scId === id)?.focus();
+      }
+    }
+
+    function renderLayers() {
+      layers.replaceChildren();
+      function renderList(components, parent) {
+        const list = document.createElement('ul');
+        for (const component of components) {
+          const item = document.createElement('li');
+          const button = document.createElement('button');
+          const icon = document.createElement('span');
+          const label = document.createElement('span');
+          button.type = 'button';
+          button.dataset.id = component.id;
+          button.setAttribute('aria-pressed', String(selectedId === component.id));
+          icon.className = 'layer-icon';
+          icon.setAttribute('aria-hidden', 'true');
+          icon.textContent = { section: '▤', card: '▣', heading: 'H', text: '≡', button: '▰', image: '▧' }[component.type];
+          label.textContent = labelFor(component);
+          button.append(icon, label);
+          button.addEventListener('click', () => {
+            setMode('edit');
+            select(component.id, 'layer');
+          });
+          item.append(button);
+          if (component.children?.length) renderList(component.children, item);
+          list.append(item);
         }
-        if (selectedId === id) selectedId = null;
-        save();
-        refresh();
+        parent.append(list);
       }
+      renderList(design.screen.components, layers);
     }
 
-    function addSection() {
-      const section = Schema.createComponent('section');
-      design.screen.components.push(section);
-      select(section.id);
-      save();
+    function selected() {
+      return selectedId ? schema.findComponent(design, selectedId) : null;
     }
 
-    function showAddDialog(parentId) {
-      const types = Object.keys(Schema.TYPES).filter(t => !Schema.isContainer(t));
-      const html = types.map(t => `<option value="${t}">${Schema.TYPES[t].label}</option>`).join('');
-      const val = prompt('Component type:\n' + types.map((t, i) => (i+1) + '. ' + Schema.TYPES[t].label).join('\n'));
-      if (val) {
-        const idx = parseInt(val, 10) - 1;
-        if (idx >= 0 && idx < types.length) {
-          addComponentTo(parentId, types[idx]);
-        }
-      }
+    function siblings(selection) {
+      return selection.parent?.children || design.screen.components;
     }
 
-    function addComponentTo(parentId, type) {
-      const res = findComponentAndParent(parentId);
-      if (!res) return;
-      const comp = Schema.createComponent(type);
-      if (!res.parent) {
-        design.screen.components.push(comp);
-      } else {
-        res.component.children = res.component.children || [];
-        res.component.children.push(comp);
-      }
-      select(comp.id);
-      save();
-    }
-
-    function getSelected() {
-      if (!selectedId) return null;
-      return Schema.findComponent(design, selectedId);
+    function move(offset) {
+      const selection = selected();
+      const list = siblings(selection);
+      const next = selection.index + offset;
+      if (next < 0 || next >= list.length) return;
+      list.splice(selection.index, 1);
+      list.splice(next, 0, selection.component);
+      changed();
+      get(`[data-move="${offset}"]:not(:disabled)`)?.focus();
     }
 
     function renderInspector() {
-      const sel = getSelected();
-      if (!sel) {
-        inspectorEl.innerHTML = `
-<div class="sc-empty">
-  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
-  Select a component to edit
-</div>`;
+      properties.replaceChildren();
+      const selection = selected();
+      if (!selection) {
+        const hint = document.createElement('p');
+        hint.className = 'hint';
+        hint.textContent = 'Select a component on the canvas or in Layers.';
+        properties.append(hint);
         return;
       }
+      const { component } = selection;
+      const title = document.createElement('h3');
+      title.textContent = schema.TYPES[component.type].label;
+      properties.append(title);
+      if (component.source) {
+        const trace = document.createElement('p');
+        trace.className = 'trace';
+        trace.textContent = 'Sketch: ' + component.source;
+        properties.append(trace);
+      }
 
-      const comp = sel.component;
-      const type = comp.type;
-      const def = Schema.TYPES[type];
-      const props = comp.props || {};
-      const style = comp.style || {};
-
-      const fields = [];
-
-      // props from schema
-      Object.keys(def.props).forEach(key => {
-        const p = def.props[key];
-        let input = '';
-        if (p.type === 'number') {
-          input = `<input type="number" data-prop="props.${key}" value="${props[key] || p.default || ''}" step="${p.step || 1}" min="${p.min || ''}" max="${p.max || ''}"/>`;
-        } else if (p.enum) {
-          input = `<select data-prop="props.${key}">` + p.enum.map(v => `<option value="${v}" ${props[key] === v ? 'selected' : ''}>${v}</option>`).join('') + `</select>`;
-        } else {
-          input = `<input type="text" data-prop="props.${key}" value="${props[key] || ''}" placeholder="${p.default || ''}"/>`;
-        }
-        fields.push(`<div class="sc-prop"><label>${key}</label>${input}</div>`);
-      });
-
-      // common style fields
+      const fields = document.createElement('div');
+      fields.className = 'fields';
+      for (const [key, spec] of Object.entries(schema.TYPES[component.type].props)) {
+        const labels = { level: 'Heading level', label: 'Button label', src: 'Image URL', alt: 'Image description' };
+        addField(fields, component, 'props', key, labels[key] || key[0].toUpperCase() + key.slice(1), spec);
+      }
       const styleFields = [
-        { key: 'color', label: 'Color', type: 'color' },
-        { key: 'backgroundColor', label: 'Background', type: 'color' },
-        { key: 'fontSize', label: 'Font size (px)', type: 'number', min: 8, max: 120 },
-        { key: 'fontWeight', label: 'Font weight', type: 'number', min: 100, max: 900, step: 100 },
-        { key: 'padding', label: 'Padding (px)', type: 'number', min: 0, max: 200 },
-        { key: 'gap', label: 'Gap (px)', type: 'number', min: 0, max: 200 },
-        { key: 'borderRadius', label: 'Border radius (px)', type: 'number', min: 0, max: 100 },
-        { key: 'width', label: 'Width (e.g. 240 or 100%)', type: 'text' }
+        ['color', 'Text colour', { placeholder: '#15352c' }],
+        ['backgroundColor', 'Background', { placeholder: '#e9efe7' }],
+        ['fontSize', 'Font size (px)', { type: 'number', min: 8, max: 120 }],
+        ['fontWeight', 'Font weight', { type: 'number', min: 100, max: 900 }],
+        ['padding', 'Padding (px)', { type: 'number', min: 0, max: 200 }],
+        ['borderRadius', 'Corner radius (px)', { type: 'number', min: 0, max: 100 }],
+        ['width', 'Width', { placeholder: '240px or 100%' }]
       ];
-
-      styleFields.forEach(f => {
-        if (style[f.key] === undefined && f.key !== 'width') return; // only show if set or common
-        let input = '';
-        if (f.type === 'color') input = `<input type="color" data-prop="style.${f.key}" value="${style[f.key] || '#000000'}"/>`;
-        else if (f.type === 'number') input = `<input type="number" data-prop="style.${f.key}" value="${style[f.key] || ''}" min="${f.min || ''}" max="${f.max || ''}" step="${f.step || 1}"/>`;
-        else input = `<input type="text" data-prop="style.${f.key}" value="${style[f.key] || ''}"/>`;
-        fields.push(`<div class="sc-prop"><label>${f.label}</label>${input}</div>`);
-      });
-
-      inspectorEl.innerHTML = fields.join('');
-
-      // bind inputs
-      inspectorEl.querySelectorAll('[data-prop]').forEach(inp => {
-        inp.addEventListener('input', () => {
-          const path = inp.dataset.prop; // e.g. "props.text" or "style.color"
-          const val = inp.type === 'number' ? (inp.value === '' ? undefined : Number(inp.value))
-                       : inp.type === 'color' ? inp.value
-                       : inp.value;
-          setPath(comp, path, val);
-          save();
-          renderCanvas(); // live update
-        });
-      });
-    }
-
-    function setPath(obj, path, val) {
-      const parts = path.split('.');
-      let cur = obj;
-      for (let i = 0; i < parts.length - 1; i++) {
-        if (!cur[parts[i]]) cur[parts[i]] = {};
-        cur = cur[parts[i]];
+      if (schema.isContainer(component.type)) {
+        styleFields.push(
+          ['direction', 'Stack direction', { enum: ['column', 'row'] }],
+          ['alignment', 'Alignment', { enum: ['left', 'center', 'right'] }],
+          ['gap', 'Gap (px)', { type: 'number', min: 0, max: 200 }]
+        );
       }
-      if (val === '' || val === undefined) delete cur[parts[parts.length - 1]];
-      else cur[parts[parts.length - 1]] = val;
-    }
+      for (const [key, label, spec] of styleFields) addField(fields, component, 'style', key, label, spec);
+      properties.append(fields);
 
-    // event delegation for header buttons
-    rootEl.addEventListener('click', e => {
-      const btn = e.target.closest('[data-action]');
-      if (!btn) return;
-      const action = btn.dataset.action;
-      if (action === 'new') {
-        if (confirm('Create new design? Unsaved changes will be lost.')) {
-          design = Schema.createDesign('Untitled');
-          selectedId = null;
-          save();
-          refresh();
-        }
-      } else if (action === 'save') {
-        const json = JSON.stringify(design, null, 2);
-        navigator.clipboard.writeText(json).then(() => alert('Copied to clipboard!'), () => alert('Failed to copy'));
-      } else if (action === 'load') {
-        loadFileEl.click();
-      } else if (action === 'add-section') {
-        addSection();
-      } else if (action === 'close-inspector') {
+      const controls = document.createElement('div');
+      controls.className = 'actions position-actions';
+      for (const [offset, label] of [[-1, 'Move earlier'], [1, 'Move later']]) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.dataset.move = offset;
+        button.textContent = label;
+        button.disabled = selection.index + offset < 0 || selection.index + offset >= siblings(selection).length;
+        button.addEventListener('click', () => move(offset));
+        controls.append(button);
+      }
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.textContent = 'Delete component';
+      remove.className = 'remove';
+      remove.addEventListener('click', () => {
+        if (!window.confirm('Delete this component and its children?')) return;
+        siblings(selection).splice(selection.index, 1);
         selectedId = null;
-        refresh();
+        changed();
+      });
+      controls.append(remove);
+      properties.append(controls);
+    }
+
+    function addField(parent, component, group, key, labelText, spec) {
+      const label = document.createElement('label');
+      label.textContent = labelText;
+      const field = document.createElement(spec.enum ? 'select' : key === 'text' && component.type === 'text' ? 'textarea' : 'input');
+      const value = component[group]?.[key];
+      if (spec.enum) {
+        field.add(new Option('Default', ''));
+        for (const option of spec.enum) field.add(new Option(option, option));
+      } else if (spec.type === 'number') {
+        field.type = 'number';
+        field.min = spec.min;
+        field.max = spec.max;
+        field.step = key === 'level' ? '1' : 'any';
+      } else {
+        field.maxLength = spec.max || 120;
+        field.placeholder = spec.placeholder || '';
+      }
+      field.value = value ?? '';
+      field.addEventListener('input', () => {
+        field.setCustomValidity('');
+        if (!field.validity.valid) return;
+        const next = { ...component[group] };
+        if (field.value === '' && !spec.required) delete next[key];
+        else next[key] = field.type === 'number' ? Number(field.value) : field.value;
+        const errors = schema.validateComponent({ ...component, [group]: next });
+        if (errors.length) {
+          field.setCustomValidity(errors[0]);
+          field.reportValidity();
+          return;
+        }
+        component[group] = next;
+        dirty = true;
+        revision += 1;
+        updateProject();
+        renderCanvas();
+        renderLayers();
+      });
+      label.append(field);
+      parent.append(label);
+    }
+
+    function refresh() {
+      updateProject();
+      renderCanvas();
+      renderLayers();
+      renderInspector();
+    }
+
+    function setMode(next) {
+      mode = next;
+      for (const button of root.querySelectorAll('[data-mode]')) {
+        button.setAttribute('aria-pressed', String(button.dataset.mode === mode));
+      }
+      renderCanvas();
+    }
+
+    function setWidth(next) {
+      width = next;
+      widthInput.value = width;
+      for (const button of root.querySelectorAll('[data-width]')) {
+        button.setAttribute('aria-pressed', String(Number(button.dataset.width) === width));
+      }
+      updateProject();
+      renderCanvas();
+    }
+
+    function useSketch(file) {
+      if (sketchObjectUrl) URL.revokeObjectURL(sketchObjectUrl);
+      sketchFile = file;
+      sketchObjectUrl = file ? URL.createObjectURL(file) : null;
+      sketchImage.src = sketchObjectUrl || root.dataset.sketch;
+      sketchCaption.textContent = file ? file.name : 'Campus Build Day · sample sketch';
+    }
+
+    async function imageData() {
+      const file = sketchFile || await fetch(root.dataset.sketch).then(response => {
+        if (!response.ok) throw new Error('Could not load the sample sketch.');
+        return response.blob();
+      });
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(new Error('Could not read the sketch.'));
+        reader.readAsDataURL(file);
+      });
+    }
+
+    async function generate() {
+      if (generating || !mayReplace()) return;
+      const requestedRevision = revision;
+      generating = true;
+      generateButton.disabled = true;
+      notify('Generating an editable draft…');
+      try {
+        const response = await fetch('/api/generate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ prompt: get('#prompt').value.trim(), imageDataUrl: await imageData() })
+        });
+        if (!response.headers.get('Content-Type')?.includes('application/json')) {
+          throw new Error('Start the ScreenCoder server to generate from an image, or choose Use sample.');
+        }
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Generation failed. Try again.');
+        const next = parseDesign(JSON.stringify(result.design));
+        if (requestedRevision !== revision) {
+          notify('The design changed while generation was running. Generate again to replace it.', true);
+          return;
+        }
+        replaceDesign(next);
+        setMode('edit');
+        notify(result.warnings?.join(' ') || 'Draft ready. Select a component to see its source in the sketch.');
+      } catch (error) {
+        notify(error.message, true);
+      } finally {
+        generating = false;
+        generateButton.disabled = false;
+      }
+    }
+
+    function exportJSON() {
+      const link = document.createElement('a');
+      const url = URL.createObjectURL(new Blob([JSON.stringify(design, null, 2)], { type: 'application/json' }));
+      link.href = url;
+      link.download = 'screen-design.json';
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    const actions = {
+      new() {
+        if (!mayReplace()) return;
+        replaceDesign(schema.createDesign('Untitled design'));
+        setMode('edit');
+        notify('New design started.');
+      },
+      save,
+      reopen() {
+        try {
+          const saved = readSaved();
+          if (!saved) return notify('Save a design first.', true);
+          if (!mayReplace()) return;
+          replaceDesign(saved, false);
+          notify('Saved design reopened.');
+        } catch (error) {
+          notify('Could not reopen the saved design. ' + error.message, true);
+        }
+      },
+      import: () => jsonFileInput.click(),
+      export: exportJSON,
+      upload: () => sketchFileInput.click(),
+      sample() {
+        if (!mayReplace()) return;
+        useSketch(null);
+        replaceDesign(demo.createEventDesign());
+        setMode('edit');
+        notify('Sample loaded. Select a component to compare it with the sketch.');
+      },
+      generate
+    };
+
+    root.addEventListener('click', event => {
+      const action = event.target.closest('[data-action]');
+      if (action) actions[action.dataset.action]();
+      const modeButton = event.target.closest('[data-mode]');
+      if (modeButton) setMode(modeButton.dataset.mode);
+      const widthButton = event.target.closest('[data-width]');
+      if (widthButton) setWidth(Number(widthButton.dataset.width));
+    });
+
+    frame.addEventListener('click', event => {
+      if (mode !== 'edit') return;
+      const component = event.target.closest('[data-sc-id]');
+      select(component?.dataset.scId, event.detail === 0 ? 'canvas' : undefined);
+    });
+
+    widthInput.addEventListener('change', () => {
+      if (widthInput.validity.valid && widthInput.value) setWidth(Number(widthInput.value));
+      else widthInput.value = width;
+    });
+
+    get('#add-component').addEventListener('submit', event => {
+      event.preventDefault();
+      const component = schema.createComponent(componentPicker.value);
+      // Defaults live in the renderer until a property is explicitly edited.
+      component.style = {};
+      const parent = selected()?.component;
+      if (parent && schema.isContainer(parent.type)) {
+        (parent.children ||= []).push(component);
+      } else {
+        design.screen.components.push(component);
+      }
+      selectedId = component.id;
+      setMode('edit');
+      changed();
+    });
+
+    sketchFileInput.addEventListener('change', () => {
+      const [file] = sketchFileInput.files;
+      sketchFileInput.value = '';
+      if (!file) return;
+      if (!imageTypes.includes(file.type) || file.size > 5 * 1024 * 1024) {
+        return notify('Choose a PNG, JPEG or WebP sketch up to 5 MB.', true);
+      }
+      useSketch(file);
+      notify('Sketch ready. Generate a draft to interpret it.');
+    });
+
+    jsonFileInput.addEventListener('change', async () => {
+      const [file] = jsonFileInput.files;
+      jsonFileInput.value = '';
+      if (!file || !mayReplace()) return;
+      const importedAt = revision;
+      try {
+        const next = parseDesign(await file.text());
+        if (importedAt !== revision) return notify('Design changed during import. Import again to replace it.', true);
+        replaceDesign(next);
+        setMode('edit');
+        notify('Design imported.');
+      } catch (error) {
+        notify('Invalid design file. ' + error.message, true);
       }
     });
 
-    // screen size buttons
-    rootEl.querySelectorAll('[data-width]').forEach(btn => {
-      btn.addEventListener('click', () => {
-        rootEl.querySelectorAll('[data-width]').forEach(b => b.classList.remove('active'));
-        btn.classList.add('active');
-        screenWidth = btn.dataset.width;
-        renderCanvas();
-      });
-    });
-
-    // file load
-    loadFileEl.addEventListener('change', e => {
-      const file = e.target.files[0];
-      if (!file) return;
-      const reader = new FileReader();
-      reader.onload = () => {
-        try {
-          const parsed = JSON.parse(reader.result);
-          const val = Schema.validateDesign(parsed);
-          if (!val.valid) throw new Error(val.errors.join('; '));
-          design = parsed;
-          selectedId = null;
-          save();
-          refresh();
-        } catch (err) {
-          alert('Invalid design file: ' + err.message);
-        }
-        e.target.value = '';
-      };
-      reader.readAsText(file);
-    });
-
+    useSketch(null);
+    try {
+      design = readSaved() || design;
+    } catch {
+      notify('The saved design could not be opened. The sample is ready to edit.', true);
+    }
+    new ResizeObserver(fitFrame).observe(stage);
     refresh();
 
-    // public API
     return {
-      getDesign: () => design,
-      setDesign: (d) => { design = d; save(); refresh(); },
+      getDesign: () => schema.deepClone(design),
+      setDesign: next => replaceDesign(parseDesign(JSON.stringify(next))),
       exportJSON: () => JSON.stringify(design, null, 2),
-      importJSON: (json) => {
-        const parsed = JSON.parse(json);
-        const val = Schema.validateDesign(parsed);
-        if (!val.valid) throw new Error(val.errors.join('; '));
-        design = parsed;
-        selectedId = null;
-        save();
-        refresh();
-      }
+      importJSON: json => replaceDesign(parseDesign(json))
     };
   }
 
-  return { createEditor: createEditor };
+  return { createEditor };
 });

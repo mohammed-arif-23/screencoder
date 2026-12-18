@@ -1,172 +1,48 @@
-# ScreenCoder
+# DesignCraft AI · ScreenCoder
 
-**Sketch to Interface** — A tool for converting sketches to responsive UI designs.
+ScreenCoder turns a paper sketch into a one-screen interface you can inspect, edit, preview, and reopen. The editor and preview render the same structured design document.
 
-## Features
+## Run on a basic laptop
 
-- **Design Document Schema** — Single JSON schema shared by editor, renderer, and backend
-- **Component Types** — heading, text, button, image, section, card
-- **Canvas Editor** — Click-to-select, drag-drop reorder, live property editing
-- **Responsive Preview** — Mobile (375px) / Desktop (max 1000px)
-- **Storage** — JSON export/import, localStorage persistence
-- **Backend API** — `POST /api/generate` (LLM + mock fallback), `POST /api/validate`
-- **LLM Integration** — Configured for local free LLM at `http://127.0.0.1:31415/v1`
+Use Node.js 18 or later. The browser editor and sample need no dependencies, API key, or GPU.
 
-## Quick Start
-
-```bash
-# Install (no dependencies required)
-npm install
-
-# Start the server
+```sh
 npm start
-# or: node server.js
-
-# In another terminal, test the API
-curl -X POST http://127.0.0.1:3000/api/generate \
-  -H "Content-Type: application/json" \
-  -d '{"prompt":"event registration page"}'
-
-# Open the editor in your browser
-open http://127.0.0.1:3000/
 ```
 
-## Project Structure
+Open [http://localhost:3000](http://localhost:3000). **Use sample** loads the included Campus Build Day sketch and its editable sample design. The editor also works on a static host from the root `index.html` for sample editing, preview, and browser storage. A running server is required for generation.
 
-```
-ScreenCoder/
-├── src/
-│   ├── schema.js       # Design document schema + validation
-│   ├── renderer.js     # Preview renderer (browser + Node)
-│   ├── editor.js       # Canvas editor with tree + inspector
-│   └── main.js         # Browser entry point
-├── public/
-│   ├── index.html      # Editor UI
-│   └── src/            # Copied modules for static serving
-├── server.js           # Backend with /api/generate + /api/validate
-├── test/
-│   ├── schema.test.js  (30 tests)
-│   └── generator.test.js (9 tests)
-├── package.json
-├── .gitignore
-└── README.md
-```
+## Classroom demo
 
-## API Endpoints
+1. **Draw.** Sketch a college event title, date, short description, registration button, and two information cards. The repo includes an original [Campus Build Day sketch](public/campus-build-day-sketch.png) for a repeatable demo.
+2. **Generate.** Upload a PNG, JPEG, or WebP up to 5 MB, request a mobile-friendly draft, and select **Generate draft**. For the included sketch, the editor starts with that image selected. Click a component and check its sketch source in the Inspector. Use **Use sample** for a demo without model access.
+3. **Edit.** Select the registration button on the canvas or in Layers and change **Button label**. Select a card in Layers and use **Move earlier** or **Move later** to swap its position. Edit a stack’s direction, alignment, or gap to adjust the layout. Image components accept a replacement image URL.
+4. **Preview and reopen.** Choose **Preview** and compare **Desktop** (900 px) and **Mobile** (375 px). The width field supports 280–1440 px. Select **Save design**, reload, and reopen the saved design. Check that the updated button and card order persisted. Use JSON export and import to move the document to another browser.
 
-### POST /api/generate
-Generate a design from a text prompt (and optional image).
+Compare the draft with the sketch for content and hierarchy. Check that changing one component leaves its siblings intact, cards stack and controls stay usable at 375 px, and the saved document restores the changes. The registration button is a visual prototype control. Booking, sign-in, and checkout require application logic.
 
-**Request:**
-```json
-{
-  "prompt": "event registration page with title, date, and register button",
-  "imageBase64": "optional base64 encoded image"
-}
+## Connect a vision model
+
+The server accepts an OpenAI-compatible Chat Completions endpoint. Set a model that supports images.
+
+```sh
+export OPENAI_BASE_URL=https://api.openai.com/v1
+export OPENAI_MODEL=gpt-4o-mini
+# Set OPENAI_API_KEY in your shell or hosting provider's environment.
+npm start
 ```
 
-**Response:**
-```json
-{
-  "design": { ... },           // Valid design document
-  "warnings": ["..."]          // Any warnings (e.g., LLM fallback)
-}
-```
+For an OpenAI-compatible local endpoint, set its own base URL and model name. The backend sends the current prompt and sketch to the configured provider. Browser storage keeps the structured design in one local slot, including each component’s sketch source description. Uploaded sketch files stay in the current editor session and are omitted from saved or exported design files.
 
-### POST /api/validate
-Validate a design document against the schema.
+## API and validation
 
-**Request:**
-```json
-{
-  "meta": { "name": "Test", "schemaVersion": "1.0", ... },
-  "screen": {
-    "id": "s1",
-    "components": [ ... ]
-  }
-}
-```
+- `POST /api/generate` accepts `{ "prompt": "...", "imageDataUrl": "data:image/png;base64,..." }` and returns `{ "design": {...}, "warnings": [] }`. Legacy `imageBase64` input is treated as PNG. With no configured model, text-only calls use local templates and image calls report that model setup is needed.
+- `POST /api/validate` accepts a design document directly and returns `{ "valid": true, "errors": [] }`.
 
-**Response:**
-```json
-{
-  "valid": true,
-  "errors": []
-}
-```
+The backend validates model output against the shared schema and retries malformed responses once with validation feedback. If the second response is invalid, the editor preserves the current design and lets you revise the brief and retry.
 
-## Design Document Schema
+`src/schema.js` defines the document, `src/renderer.js` renders it, `src/editor.js` edits it, and `server.js` serves the editor and API.
 
-The design document is the single source of truth:
-
-```json
-{
-  "meta": {
-    "name": "My Design",
-    "schemaVersion": "1.0",
-    "createdAt": "2025-01-01T00:00:00.000Z",
-    "updatedAt": "2025-01-01T00:00:00.000Z"
-  },
-  "screen": {
-    "id": "s1",
-    "components": [
-      {
-        "id": "c1",
-        "type": "section",
-        "props": {},
-        "style": { "padding": 16, "gap": 16, "alignment": "center" },
-        "children": [
-          { "id": "c1-1", "type": "heading", "props": { "text": "Title", "level": 1 }, "style": {} }
-        ]
-      }
-    ]
-  }
-}
-```
-
-### Component Types
-
-| Type | Container | Props |
-|------|-----------|-------|
-| `heading` | No | `text` (required), `level` (1-6) |
-| `text` | No | `text` (required) |
-| `button` | No | `label` (required), `variant` (primary/secondary) |
-| `image` | No | `src` (URL), `alt` |
-| `section` | Yes | — |
-| `card` | Yes | — |
-
-### Style Properties (all optional)
-
-- `color`, `backgroundColor` — CSS color strings
-- `fontSize` — pixels (number)
-- `fontWeight` — 100-900
-- `padding`, `gap`, `borderRadius` — pixels (number)
-- `width` — string like `"240px"` or `"100%"`
-- `alignment` — `"left"`, `"center"`, `"right"`
-- `direction` — `"column"`, `"row"`
-
-## LLM Configuration
-
-Set these environment variables to use a real LLM:
-
-```bash
-# Required for real LLM (provided)
-OPENAI_API_KEY=freellmapi-db3c5c031a07352408a5ea37ad056e416a95dbcd7f5fc8d8
-OPENAI_BASE_URL=http://127.0.0.1:31415/v1
-OPENAI_MODEL=gpt-4o-mini  # optional, defaults to gpt-4o-mini
-PORT=3000  # optional, defaults to 3000
-```
-
-When the LLM endpoint is unavailable, the server falls back to a mock generator that produces valid designs for common patterns (event registration, landing pages, dashboards, blogs).
-
-## Running Tests
-
-```bash
+```sh
 npm test
-# or:
-node test/schema.test.js && node test/generator.test.js
 ```
-
-## License
-
-MIT
