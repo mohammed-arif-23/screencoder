@@ -21,16 +21,24 @@ Open [http://localhost:3000](http://localhost:3000). **Use sample** loads the in
 
 Compare the draft with the sketch for content and hierarchy. Check that changing one component leaves its siblings intact, cards stack and controls stay usable at 375 px, and the saved document restores the changes. The registration button is a visual prototype control. Booking, sign-in, and checkout require application logic.
 
-## Connect a vision model (FreeLLM API)
+## Connect a vision model (Groq / FreeLLM API)
 
-The server accepts FreeLLM API or any OpenAI-compatible Chat Completions endpoint. Copy `.env.example` to `.env` (or export variables in your shell):
+The server accepts Groq, FreeLLM API, or any OpenAI-compatible Chat Completions endpoint. Copy `.env.example` to `.env` (or export variables in your shell / hosting provider):
 
+**Groq (recommended fast free vision):**
+```sh
+export GROQ_API_KEY=your-groq-api-key-here
+npm start
+```
+When `GROQ_API_KEY` is set without a custom base URL, the server automatically uses `https://api.groq.com/openai/v1` and `qwen/qwen3.8-27b` for vision and text generation.
+
+**FreeLLM API / custom OpenAI-compatible endpoint:**
 ```sh
 export FREELLM_BASE_URL=http://127.0.0.1:31415/v1
 export FREELLM_API_KEY=your-freellmapi-key-here
 export FREELLM_TEXT_MODEL=auto
 export FREELLM_VISION_MODEL=qwen2.5-vl-72b
-export FREELLM_VISION_FALLBACKS=nemotron-3.5-super-vl,glm-4.6v-flash,llama-3.2-11b-vision,gemini-2.5-flash,auto
+export FREELLM_VISION_FALLBACKS=glm-4.6v-flash,llama-3.2-11b-vision
 npm start
 ```
 

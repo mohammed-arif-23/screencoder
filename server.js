@@ -8,9 +8,9 @@ const publicDir = path.join(__dirname, 'public');
 const sourceDir = path.join(__dirname, 'src');
 const maxImageBytes = 5 * 1024 * 1024;
 const maxBodyBytes = 8 * 1024 * 1024;
-const defaultVisionModel = 'qwen2.5-vl-72b';
-const defaultVisionFallbacks = ['nemotron-3.5-super-vl', 'glm-4.6v-flash', 'llama-3.2-11b-vision', 'gemini-2.5-flash', 'auto'];
-const visionModelPattern = /(-vl\b|vl-|vision|moondream|omni|4\.6v|^gemini-|^gemma-4|^llama-4-scout|^mistral-small-3\.[12]|^auto$|^fusion$)/i;
+const defaultVisionModel = 'qwen/qwen3.8-27b';
+const defaultVisionFallbacks = ['qwen2.5-vl-72b', 'glm-4.6v-flash', 'llama-3.2-11b-vision'];
+const visionModelPattern = /(-vl\b|vl-|vision|moondream|omni|4\.6v|qwen\/?3\.8|^gemini-|^gemma-4|^llama-4-scout|^mistral-small-3\.[12]|^auto$|^fusion$)/i;
 const mediaTypes = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
@@ -42,14 +42,15 @@ function isVisionCapableModel(modelId) {
 }
 
 function buildModelConfig(env = {}) {
-  const apiKey = env.FREELLM_API_KEY || env.OPENAI_API_KEY || '';
-  const rawBase = env.FREELLM_BASE_URL || env.OPENAI_BASE_URL || (env.OPENAI_API_KEY ? 'https://api.openai.com/v1' : '');
+  const isGroq = Boolean(env.GROQ_API_KEY && !env.FREELLM_BASE_URL && !env.OPENAI_BASE_URL);
+  const apiKey = env.FREELLM_API_KEY || env.GROQ_API_KEY || env.OPENAI_API_KEY || '';
+  const rawBase = env.FREELLM_BASE_URL || env.OPENAI_BASE_URL || (env.GROQ_API_KEY ? 'https://api.groq.com/openai/v1' : (env.OPENAI_API_KEY ? 'https://api.openai.com/v1' : ''));
   const baseURL = rawBase.replace(/\/+$/, '');
-  const textModel = env.FREELLM_TEXT_MODEL || env.OPENAI_MODEL || 'auto';
+  const textModel = env.FREELLM_TEXT_MODEL || env.OPENAI_MODEL || (isGroq ? 'qwen/qwen3.8-27b' : 'auto');
   const visionModel = env.FREELLM_VISION_MODEL || env.OPENAI_MODEL || defaultVisionModel;
-  const visionFallbacks = env.FREELLM_VISION_FALLBACKS
+  const visionFallbacks = env.FREELLM_VISION_FALLBACKS !== undefined
     ? env.FREELLM_VISION_FALLBACKS.split(',').map(s => s.trim()).filter(Boolean)
-    : defaultVisionFallbacks;
+    : (isGroq || baseURL.includes('api.groq.com') ? [] : defaultVisionFallbacks);
   const timeoutMs = Number(env.FREELLM_TIMEOUT_MS) || 60000;
   return { apiKey, baseURL, textModel, visionModel, visionFallbacks, timeoutMs };
 }
@@ -348,6 +349,67 @@ async function analyzeWithVision(config, prompt, image, requestedModel) {
   };
 }
 
+function extractJSON(content) {
+  if (typeof content !== 'string') return null;
+  const cleaned = content.trim().replace(/^```(?:json)?\s*|\s*```$/gi, '').trim();
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start !== -1 && end > start) {
+      return JSON.parse(cleaned.slice(start, end + 1));
+    }
+    throw new Error('No JSON object found in model response.');
+  }
+}
+
+function sanitizeDesign(design, image) {
+  if (!design || typeof design !== 'object' || Array.isArray(design)) return design;
+  const now = new Date().toISOString();
+  if (!design.meta || typeof design.meta !== 'object') {
+    design.meta = { name: 'Generated Design', schemaVersion: '1.0', createdAt: now, updatedAt: now };
+  } else {
+    design.meta.name = design.meta.name || 'Generated Design';
+    design.meta.schemaVersion = design.meta.schemaVersion || '1.0';
+    design.meta.createdAt = design.meta.createdAt || now;
+    design.meta.updatedAt = design.meta.updatedAt || now;
+  }
+  if (!design.screen || typeof design.screen !== 'object') return design;
+  design.screen.id = typeof design.screen.id === 'string' && design.screen.id.trim() ? design.screen.id : 's1';
+  if (!Array.isArray(design.screen.components)) return design;
+
+  const usedIds = new Set();
+  let seq = 1;
+  function uniqueId(raw) {
+    let id = (typeof raw === 'string' && raw.trim()) ? raw.trim() : `c${seq++}`;
+    while (usedIds.has(id)) id = `c${seq++}`;
+    usedIds.add(id);
+    return id;
+  }
+
+  function cleanNode(node) {
+    if (!node || typeof node !== 'object') return node;
+    node.id = uniqueId(node.id);
+    if (!node.props || typeof node.props !== 'object' || Array.isArray(node.props)) node.props = {};
+    if (!node.style || typeof node.style !== 'object' || Array.isArray(node.style)) node.style = {};
+    if (node.type === 'button' && !node.props.variant) node.props.variant = 'primary';
+    if (node.type === 'image' && typeof node.props.src === 'string' && !/^(https?:\/\/|\/|data:image\/)/.test(node.props.src)) {
+      node.props.src = '';
+    }
+    if (image && (!node.source || typeof node.source !== 'string' || !node.source.trim())) {
+      node.source = `inferred from sketch (${node.type || 'element'})`;
+    }
+    if (Array.isArray(node.children)) {
+      node.children = node.children.map(cleanNode);
+    }
+    return node;
+  }
+
+  design.screen.components = design.screen.components.map(cleanNode);
+  return design;
+}
+
 async function generateWithModel(config, prompt, image, options = {}) {
   const useVision = Boolean(image || options.useVision);
   const modelChain = useVision
@@ -375,7 +437,7 @@ async function generateWithModel(config, prompt, image, options = {}) {
     let design;
     let errors;
     try {
-      design = JSON.parse(content.trim().replace(/^```(?:json)?\s*|\s*```$/gi, ''));
+      design = sanitizeDesign(extractJSON(content), image);
       errors = modelErrors(design, image);
     } catch {
       errors = ['The response must be a JSON design document.'];
