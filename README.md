@@ -21,22 +21,27 @@ Open [http://localhost:3000](http://localhost:3000). **Use sample** loads the in
 
 Compare the draft with the sketch for content and hierarchy. Check that changing one component leaves its siblings intact, cards stack and controls stay usable at 375 px, and the saved document restores the changes. The registration button is a visual prototype control. Booking, sign-in, and checkout require application logic.
 
-## Connect a vision model
+## Connect a vision model (FreeLLM API)
 
-The server accepts an OpenAI-compatible Chat Completions endpoint. Set a model that supports images.
+The server accepts FreeLLM API or any OpenAI-compatible Chat Completions endpoint. Copy `.env.example` to `.env` (or export variables in your shell):
 
 ```sh
-export OPENAI_BASE_URL=https://api.openai.com/v1
-export OPENAI_MODEL=gpt-4o-mini
-# Set OPENAI_API_KEY in your shell or hosting provider's environment.
+export FREELLM_BASE_URL=http://127.0.0.1:31415/v1
+export FREELLM_API_KEY=your-freellmapi-key-here
+export FREELLM_TEXT_MODEL=auto
+export FREELLM_VISION_MODEL=qwen2.5-vl-72b
+export FREELLM_VISION_FALLBACKS=nemotron-3.5-super-vl,glm-4.6v-flash,llama-3.2-11b-vision,gemini-2.5-flash,auto
 npm start
 ```
 
-For an OpenAI-compatible local endpoint, set its own base URL and model name. The backend sends the current prompt and sketch to the configured provider. Browser storage keeps the structured design in one local slot, including each component’s sketch source description. Uploaded sketch files stay in the current editor session and are omitted from saved or exported design files.
+Legacy `OPENAI_BASE_URL`, `OPENAI_API_KEY`, and `OPENAI_MODEL` variables are also supported as fallbacks. The backend sends the current prompt and sketch to the configured provider. Browser storage keeps the structured design in one local slot, including each component’s sketch source description. Uploaded sketch files stay in the current editor session and are omitted from saved or exported design files.
 
 ## API and validation
 
-- `POST /api/generate` accepts `{ "prompt": "...", "imageDataUrl": "data:image/png;base64,..." }` and returns `{ "design": {...}, "warnings": [] }`. Legacy `imageBase64` input is treated as PNG. With no configured model, text-only calls use local templates and image calls report that model setup is needed.
+- `GET /api/health` returns server status, FreeLLM API reachability, active default text/vision models, and available model counts.
+- `GET /api/models` proxies `/models` from FreeLLM API with `isVision` metadata. Supports `?vision=true` and `?available=true`.
+- `POST /api/vision/analyze` accepts `{ "imageDataUrl": "data:image/png;base64,..." }` (or `imageBase64` / `imageUrl`), optional `prompt`, and optional `model`, and returns `{ "analysis": "...", "model": "...", "usage": {...}, "warnings": [] }`.
+- `POST /api/generate` accepts `{ "prompt": "...", "imageDataUrl": "data:image/png;base64,..." }` (or `imageBase64` / `imageUrl`), optional `model`, and optional `useVision`. Returns `{ "design": {...}, "model": "...", "usedVision": true|false, "warnings": [] }`. When an image is supplied, it automatically routes through the vision model and fallback chain. With no configured model, text-only calls use local templates and image calls report that model setup is needed.
 - `POST /api/validate` accepts a design document directly and returns `{ "valid": true, "errors": [] }`.
 
 The backend validates model output against the shared schema and retries malformed responses once with validation feedback. If the second response is invalid, the editor preserves the current design and lets you revise the brief and retry.

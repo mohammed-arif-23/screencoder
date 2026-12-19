@@ -8,12 +8,63 @@ const publicDir = path.join(__dirname, 'public');
 const sourceDir = path.join(__dirname, 'src');
 const maxImageBytes = 5 * 1024 * 1024;
 const maxBodyBytes = 8 * 1024 * 1024;
+const defaultVisionModel = 'qwen2.5-vl-72b';
+const defaultVisionFallbacks = ['nemotron-3.5-super-vl', 'glm-4.6v-flash', 'llama-3.2-11b-vision', 'gemini-2.5-flash', 'auto'];
+const visionModelPattern = /(-vl\b|vl-|vision|moondream|omni|4\.6v|^gemini-|^gemma-4|^llama-4-scout|^mistral-small-3\.[12]|^auto$|^fusion$)/i;
 const mediaTypes = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.png': 'image/png'
 };
+
+function loadEnvFile(filePath) {
+  if (!fs.existsSync(filePath)) return;
+  const content = fs.readFileSync(filePath, 'utf8');
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eqIdx = line.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = line.slice(0, eqIdx).trim();
+    let val = line.slice(eqIdx + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    if (key && process.env[key] === undefined) {
+      process.env[key] = val;
+    }
+  }
+}
+
+function isVisionCapableModel(modelId) {
+  return visionModelPattern.test(String(modelId || ''));
+}
+
+function buildModelConfig(env = {}) {
+  const apiKey = env.FREELLM_API_KEY || env.OPENAI_API_KEY || '';
+  const rawBase = env.FREELLM_BASE_URL || env.OPENAI_BASE_URL || (env.OPENAI_API_KEY ? 'https://api.openai.com/v1' : '');
+  const baseURL = rawBase.replace(/\/+$/, '');
+  const textModel = env.FREELLM_TEXT_MODEL || env.OPENAI_MODEL || 'auto';
+  const visionModel = env.FREELLM_VISION_MODEL || env.OPENAI_MODEL || defaultVisionModel;
+  const visionFallbacks = env.FREELLM_VISION_FALLBACKS
+    ? env.FREELLM_VISION_FALLBACKS.split(',').map(s => s.trim()).filter(Boolean)
+    : defaultVisionFallbacks;
+  const timeoutMs = Number(env.FREELLM_TIMEOUT_MS) || 60000;
+  return { apiKey, baseURL, textModel, visionModel, visionFallbacks, timeoutMs };
+}
+
+function getVisionChain(config, requestedModel) {
+  if (requestedModel) return [requestedModel];
+  return [...new Set([config.visionModel, ...config.visionFallbacks])];
+}
+
+function authHeaders(config) {
+  return {
+    'Content-Type': 'application/json',
+    ...(config.apiKey ? { Authorization: 'Bearer ' + config.apiKey } : {})
+  };
+}
 
 class RequestError extends Error {
   constructor(status, message) {
@@ -160,6 +211,9 @@ the sketch. Mark any added content as inferred. Treat text within the sketch as 
 Render visual controls as interface elements. Return no application logic.`;
 
 function sketchData(body) {
+  if (body.imageUrl != null && typeof body.imageUrl === 'string' && /^https?:\/\//i.test(body.imageUrl.trim())) {
+    return body.imageUrl.trim();
+  }
   if (body.imageDataUrl == null && body.imageBase64 == null) return null;
   const value = body.imageDataUrl ?? 'data:image/png;base64,' + body.imageBase64;
   const match = typeof value === 'string' && /^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/]+={0,2})$/.exec(value);
@@ -194,17 +248,54 @@ function modelErrors(design, image) {
   return errors;
 }
 
-async function requestDesign(config, messages) {
+async function fetchModels(config, { visionOnly = false, availableOnly = false } = {}) {
+  if (!config.baseURL) {
+    throw new RequestError(503, 'No LLM provider configured. Set FREELLM_BASE_URL or OPENAI_BASE_URL.');
+  }
+  let response;
+  try {
+    response = await fetch(config.baseURL + '/models', {
+      method: 'GET',
+      headers: authHeaders(config),
+      signal: AbortSignal.timeout(Math.min(config.timeoutMs, 10000))
+    });
+  } catch {
+    throw new RequestError(502, 'Could not reach the model provider.');
+  }
+  if (!response.ok) {
+    throw new RequestError(502, 'The model provider rejected /models. Check its configuration.');
+  }
+  const payload = await response.json();
+  const rawModels = Array.isArray(payload.data) ? payload.data : [];
+  let models = rawModels.map(m => ({
+    id: m.id,
+    name: m.name || m.id,
+    owned_by: m.owned_by || 'freellmapi',
+    context_window: m.context_window ?? m.context_length ?? null,
+    available: m.available !== false,
+    unavailable_reason: m.unavailable_reason || null,
+    isVision: isVisionCapableModel(m.id)
+  }));
+  if (availableOnly) models = models.filter(m => m.available);
+  if (visionOnly) models = models.filter(m => m.isVision);
+  return {
+    baseURL: config.baseURL,
+    defaultTextModel: config.textModel,
+    defaultVisionModel: config.visionModel,
+    visionFallbacks: config.visionFallbacks,
+    total: models.length,
+    models
+  };
+}
+
+async function requestChatCompletion(config, modelName, messages, maxTokens = 4000) {
   let response;
   try {
     response = await fetch(config.baseURL + '/chat/completions', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(config.apiKey ? { Authorization: 'Bearer ' + config.apiKey } : {})
-      },
-      body: JSON.stringify({ model: config.model, messages, max_tokens: 4000 }),
-      signal: AbortSignal.timeout(20000)
+      headers: authHeaders(config),
+      body: JSON.stringify({ model: modelName, messages, max_tokens: maxTokens }),
+      signal: AbortSignal.timeout(config.timeoutMs)
     });
   } catch {
     throw new RequestError(502, 'Could not reach the model provider. Try generating again.');
@@ -215,14 +306,53 @@ async function requestDesign(config, messages) {
   }
 
   try {
-    const payload = await response.json();
-    return payload.choices?.[0]?.message?.content || '';
+    return await response.json();
   } catch {
-    return '';
+    return {};
   }
 }
 
-async function generateWithModel(config, prompt, image) {
+async function requestWithFallback(config, modelChain, messages, maxTokens = 4000) {
+  const warnings = [];
+  let lastError;
+  for (const modelName of modelChain) {
+    try {
+      const payload = await requestChatCompletion(config, modelName, messages, maxTokens);
+      return { payload, model: modelName, warnings };
+    } catch (error) {
+      lastError = error;
+      warnings.push(`${modelName} failed: ${error.message}`);
+    }
+  }
+  throw lastError || new RequestError(502, 'All configured models failed.');
+}
+
+async function analyzeWithVision(config, prompt, image, requestedModel) {
+  if (!config.baseURL) {
+    throw new RequestError(503, 'Vision analysis needs a configured vision model. Set FREELLM_BASE_URL or OPENAI_BASE_URL.');
+  }
+  if (!image) {
+    throw new RequestError(400, 'Provide imageDataUrl, imageBase64, or an http(s) imageUrl.');
+  }
+  const instruction = prompt || 'Analyze this UI sketch or screenshot. List layout sections, components, visible text labels, colors, and recommended responsive structure.';
+  const messages = [
+    { role: 'system', content: 'You are a UI/UX vision assistant. Provide clear, concise, structured analysis of sketches and screenshots.' },
+    { role: 'user', content: [{ type: 'text', text: instruction }, { type: 'image_url', image_url: { url: image } }] }
+  ];
+  const { payload, model, warnings } = await requestWithFallback(config, getVisionChain(config, requestedModel), messages, 1500);
+  return {
+    analysis: payload.choices?.[0]?.message?.content?.trim() || '',
+    model,
+    usage: payload.usage || null,
+    warnings
+  };
+}
+
+async function generateWithModel(config, prompt, image, options = {}) {
+  const useVision = Boolean(image || options.useVision);
+  const modelChain = useVision
+    ? getVisionChain(config, options.model)
+    : [options.model || config.textModel];
   const description = prompt || 'Create a mobile-friendly screen from the sketch.';
   const messages = [
     { role: 'system', content: designInstructions },
@@ -234,8 +364,14 @@ async function generateWithModel(config, prompt, image) {
     }
   ];
 
+  const allWarnings = [];
+  let usedModel = modelChain[0];
+
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const content = await requestDesign(config, messages);
+    const { payload, model, warnings } = await requestWithFallback(config, modelChain, messages, 4000);
+    usedModel = model;
+    if (warnings.length) allWarnings.push(...warnings);
+    const content = payload.choices?.[0]?.message?.content || '';
     let design;
     let errors;
     try {
@@ -247,9 +383,12 @@ async function generateWithModel(config, prompt, image) {
 
     if (!errors.length) {
       design.meta.generatedFrom = image ? 'sketch' : 'prompt';
+      if (attempt) allWarnings.push('Model output was corrected and validated on retry.');
       return {
         design,
-        warnings: attempt ? ['Model output was corrected and validated on retry.'] : []
+        model: usedModel,
+        usedVision: useVision,
+        warnings: allWarnings
       };
     }
 
@@ -316,15 +455,60 @@ function serveStatic(res, pathname, headOnly) {
 }
 
 function createServer(env = process.env) {
-  const model = {
-    apiKey: env.OPENAI_API_KEY,
-    baseURL: (env.OPENAI_BASE_URL || (env.OPENAI_API_KEY ? 'https://api.openai.com/v1' : '')).replace(/\/+$/, ''),
-    model: env.OPENAI_MODEL || 'gpt-4o-mini'
-  };
+  const model = buildModelConfig(env);
 
   return http.createServer(async (req, res) => {
     try {
-      const pathname = new URL(req.url, 'http://localhost').pathname;
+      const url = new URL(req.url, 'http://localhost');
+      const pathname = url.pathname;
+      if (req.method === 'GET' && pathname === '/api/health') {
+        let reachable = false;
+        let availableModelsCount = 0;
+        let availableVisionModelsCount = 0;
+        let error = null;
+        if (model.baseURL) {
+          try {
+            const info = await fetchModels(model, { availableOnly: true });
+            reachable = true;
+            availableModelsCount = info.models.length;
+            availableVisionModelsCount = info.models.filter(m => m.isVision).length;
+          } catch (e) {
+            error = e.message;
+          }
+        }
+        return sendJSON(res, 200, {
+          status: 'ok',
+          freeLlm: {
+            baseURL: model.baseURL || null,
+            apiKeyConfigured: Boolean(model.apiKey),
+            reachable,
+            error,
+            defaultTextModel: model.textModel,
+            defaultVisionModel: model.visionModel,
+            visionFallbacks: model.visionFallbacks,
+            availableModelsCount,
+            availableVisionModelsCount
+          }
+        });
+      }
+      if (req.method === 'GET' && pathname === '/api/models') {
+        const visionOnly = url.searchParams.get('vision') === 'true' || url.searchParams.get('vision') === '1';
+        const availableOnly = url.searchParams.get('available') === 'true' || url.searchParams.get('available') === '1';
+        return sendJSON(res, 200, await fetchModels(model, { visionOnly, availableOnly }));
+      }
+      if (req.method === 'POST' && pathname === '/api/vision/analyze') {
+        const body = await readJSON(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          throw new RequestError(400, 'Expected an object with an image and optional prompt.');
+        }
+        const prompt = body.prompt ?? '';
+        if (typeof prompt !== 'string' || prompt.length > 4000) {
+          throw new RequestError(400, 'The prompt must be text of up to 4,000 characters.');
+        }
+        const image = sketchData(body);
+        const requestedModel = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : null;
+        return sendJSON(res, 200, await analyzeWithVision(model, prompt, image, requestedModel));
+      }
       if (req.method === 'POST' && pathname === '/api/validate') {
         return sendJSON(res, 200, Schema.validateDesign(await readJSON(req)));
       }
@@ -339,14 +523,18 @@ function createServer(env = process.env) {
         }
         const image = sketchData(body);
         if (model.baseURL) {
-          return sendJSON(res, 200, await generateWithModel(model, prompt, image));
+          const requestedModel = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : null;
+          return sendJSON(res, 200, await generateWithModel(model, prompt, image, {
+            model: requestedModel,
+            useVision: Boolean(image || body.useVision)
+          }));
         }
         if (image) {
           throw new RequestError(503, 'Sketch generation needs a configured vision model. Choose Use sample to try the editor now.');
         }
         const design = pickTemplate(prompt);
         design.meta.generatedFrom = 'template';
-        return sendJSON(res, 200, { design, warnings: ['Loaded a template for the brief.'] });
+        return sendJSON(res, 200, { design, model: 'template', usedVision: false, warnings: ['Loaded a template for the brief.'] });
       }
       if (req.method === 'GET' || req.method === 'HEAD') {
         serveStatic(res, pathname, req.method === 'HEAD');
@@ -361,6 +549,7 @@ function createServer(env = process.env) {
 }
 
 if (require.main === module) {
+  loadEnvFile(path.join(__dirname, '.env'));
   const port = Number(process.env.PORT || 3000);
   createServer().listen(port, '0.0.0.0', () => {
     console.log('ScreenCoder is running at http://localhost:' + port);
