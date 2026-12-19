@@ -303,7 +303,19 @@ async function requestChatCompletion(config, modelName, messages, maxTokens = 40
   }
 
   if (!response.ok) {
-    throw new RequestError(502, 'The model provider rejected the request. Check its configuration and image support.');
+    let detail = '';
+    try {
+      const errBody = await response.json();
+      detail = errBody?.error?.message || '';
+    } catch {
+      try { detail = await response.text(); } catch {}
+    }
+    if (response.status === 429) {
+      throw new RequestError(429, detail || `Rate limit reached for ${modelName}. Wait a few seconds and try again.`);
+    }
+    throw new RequestError(502, detail
+      ? `Model provider error (${response.status}): ${detail}`
+      : 'The model provider rejected the request. Check its configuration and image support.');
   }
 
   try {
@@ -364,6 +376,44 @@ function extractJSON(content) {
   }
 }
 
+const TYPE_ALIASES = {
+  view: 'section',
+  container: 'section',
+  box: 'section',
+  div: 'section',
+  header: 'section',
+  footer: 'section',
+  main: 'section',
+  row: 'section',
+  column: 'section',
+  stack: 'section',
+  nav: 'section',
+  form: 'section',
+  title: 'heading',
+  h1: 'heading',
+  h2: 'heading',
+  h3: 'heading',
+  paragraph: 'text',
+  label: 'text',
+  span: 'text',
+  p: 'text',
+  subtitle: 'text',
+  caption: 'text',
+  btn: 'button',
+  cta: 'button',
+  link: 'button',
+  img: 'image',
+  photo: 'image',
+  picture: 'image'
+};
+
+const VALID_STYLE_KEYS = new Set([
+  'color', 'backgroundColor', 'fontSize', 'fontWeight',
+  'padding', 'gap', 'borderRadius', 'width', 'alignment', 'direction'
+]);
+
+const HEX_COLOR_RE = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i;
+
 function sanitizeDesign(design, image) {
   if (!design || typeof design !== 'object' || Array.isArray(design)) return design;
   const now = new Date().toISOString();
@@ -388,20 +438,81 @@ function sanitizeDesign(design, image) {
     return id;
   }
 
+  function cleanStyle(rawStyle) {
+    const out = {};
+    if (!rawStyle || typeof rawStyle !== 'object' || Array.isArray(rawStyle)) return out;
+    if (rawStyle.flexDirection === 'row' || rawStyle.flexDirection === 'column') {
+      out.direction = rawStyle.flexDirection;
+    }
+    for (const [k, v] of Object.entries(rawStyle)) {
+      if (!VALID_STYLE_KEYS.has(k) || v == null || v === '') continue;
+      if (k === 'color' || k === 'backgroundColor') {
+        if (typeof v === 'string' && HEX_COLOR_RE.test(v.trim())) out[k] = v.trim();
+        continue;
+      }
+      if (k === 'fontSize' || k === 'fontWeight' || k === 'padding' || k === 'gap' || k === 'borderRadius') {
+        const num = typeof v === 'string' ? parseFloat(v) : v;
+        if (typeof num === 'number' && Number.isFinite(num)) {
+          out[k] = k === 'fontWeight' ? Math.min(900, Math.max(100, Math.round(num))) : Math.max(0, num);
+        }
+        continue;
+      }
+      if (k === 'alignment' && (v === 'left' || v === 'center' || v === 'right')) {
+        out[k] = v;
+        continue;
+      }
+      if (k === 'direction' && (v === 'row' || v === 'column')) {
+        out[k] = v;
+        continue;
+      }
+      if (k === 'width' && typeof v === 'string') {
+        out[k] = v;
+      }
+    }
+    return out;
+  }
+
   function cleanNode(node) {
     if (!node || typeof node !== 'object') return node;
     node.id = uniqueId(node.id);
-    if (!node.props || typeof node.props !== 'object' || Array.isArray(node.props)) node.props = {};
-    if (!node.style || typeof node.style !== 'object' || Array.isArray(node.style)) node.style = {};
-    if (node.type === 'button' && !node.props.variant) node.props.variant = 'primary';
-    if (node.type === 'image' && typeof node.props.src === 'string' && !/^(https?:\/\/|\/|data:image\/)/.test(node.props.src)) {
-      node.props.src = '';
+    if (typeof node.type === 'string') {
+      const lower = node.type.toLowerCase();
+      if (TYPE_ALIASES[lower]) node.type = TYPE_ALIASES[lower];
     }
+    if (!node.props || typeof node.props !== 'object' || Array.isArray(node.props)) node.props = {};
+    node.style = cleanStyle(node.style);
+
+    if (node.type === 'heading') {
+      if (!node.props.text && typeof node.props.label === 'string') node.props.text = node.props.label;
+      if (!node.props.text) node.props.text = 'Heading';
+      const lvl = Number(node.props.level);
+      node.props.level = Number.isFinite(lvl) ? Math.min(6, Math.max(1, Math.round(lvl))) : 2;
+    } else if (node.type === 'text') {
+      if (!node.props.text && typeof node.props.label === 'string') node.props.text = node.props.label;
+      if (!node.props.text) node.props.text = 'Text';
+    } else if (node.type === 'button') {
+      if (!node.props.label && typeof node.props.text === 'string') node.props.label = node.props.text;
+      if (!node.props.label) node.props.label = 'Button';
+      if (node.props.variant !== 'primary' && node.props.variant !== 'secondary') node.props.variant = 'primary';
+    } else if (node.type === 'image') {
+      if (typeof node.props.src !== 'string' || !/^(https?:\/\/|\/|data:image\/)/.test(node.props.src)) {
+        node.props.src = '';
+      }
+      if (typeof node.props.alt !== 'string') node.props.alt = 'Image';
+    } else if (node.type === 'section' || node.type === 'card') {
+      node.props = {};
+      if (Array.isArray(node.children)) {
+        node.children = node.children.map(cleanNode);
+      } else if (node.children === undefined) {
+        node.children = [];
+      }
+    }
+
     if (image && (!node.source || typeof node.source !== 'string' || !node.source.trim())) {
       node.source = `inferred from sketch (${node.type || 'element'})`;
     }
-    if (Array.isArray(node.children)) {
-      node.children = node.children.map(cleanNode);
+    if (Array.isArray(node.children) && node.type !== 'section' && node.type !== 'card') {
+      delete node.children;
     }
     return node;
   }
@@ -415,6 +526,8 @@ async function generateWithModel(config, prompt, image, options = {}) {
   const modelChain = useVision
     ? getVisionChain(config, options.model)
     : [options.model || config.textModel];
+  const isGroq = config.baseURL.includes('api.groq.com');
+  const maxTokens = Number(process.env.FREELLM_MAX_TOKENS) || (isGroq ? 950 : 4000);
   const description = prompt || 'Create a mobile-friendly screen from the sketch.';
   const messages = [
     { role: 'system', content: designInstructions },
@@ -430,7 +543,7 @@ async function generateWithModel(config, prompt, image, options = {}) {
   let usedModel = modelChain[0];
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const { payload, model, warnings } = await requestWithFallback(config, modelChain, messages, 4000);
+    const { payload, model, warnings } = await requestWithFallback(config, modelChain, messages, maxTokens);
     usedModel = model;
     if (warnings.length) allWarnings.push(...warnings);
     const content = payload.choices?.[0]?.message?.content || '';
