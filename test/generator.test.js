@@ -379,3 +379,62 @@ test('detailed flat-node generation retains valid regions and repairs only missi
   assert.deepEqual(imageNode.props.crop, crop);
   assert.match(result.warnings.join(' '), /retained regions/);
 });
+
+
+const cfEnv = {
+  CLOUDFLARE_ACCOUNT_ID: 'a'.repeat(32),
+  CLOUDFLARE_API_TOKEN: 'test-cloud-token',
+  GROQ_API_KEY: 'test-backup',
+  FREELLM_BASE_URL: 'http://localhost:31415/v1'
+};
+const cfModel = '@cf/google/gemma-4-26b-a4b-it';
+
+test('Cloudflare configuration requires an account and a scoped token', () => {
+  assert.throws(() => createServer({ CLOUDFLARE_API_TOKEN: 'test' }), /ACCOUNT_ID/);
+  assert.throws(() => createServer({ ...cfEnv, CLOUDFLARE_API_TOKEN: 'cfk_mock' }), /Global keys/);
+});
+
+test('Cloudflare takes precedence and sends the sketch in one fast request', async t => {
+  const url = await listen(t, createServer(cfEnv));
+  const base = 'https://api.cloudflare.com/client/v4/accounts/' + cfEnv.CLOUDFLARE_ACCOUNT_ID + '/ai';
+  const original = global.fetch;
+  const calls = [];
+  t.mock.method(global, 'fetch', async (address, options) => {
+    if (address.startsWith(url)) return original(address, options);
+    calls.push([address, options]);
+    if (address.includes('/models/search')) return Response.json({ result: [{ name: cfModel }] });
+    return Response.json({ choices: [{ message: { content: JSON.stringify(createEventDesign()) } }] });
+  });
+  const health = await (await fetch(url + '/api/health')).json();
+  assert.equal(health.freeLlm.availableVisionModelsCount, 1);
+  assert.ok(!JSON.stringify(health).includes(cfEnv.CLOUDFLARE_ACCOUNT_ID));
+  const result = await (await post(url, { imageDataUrl, detailed: false })).json();
+  assert.equal(result.routedVia, 'cloudflare');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1][0], base + '/v1/chat/completions');
+  assert.equal(calls[1][1].headers.Authorization, 'Bearer test-cloud-token');
+  const body = JSON.parse(calls[1][1].body);
+  assert.equal(body.model, cfModel);
+  assert.equal(body.messages[1].content[1].image_url.url, imageDataUrl);
+});
+
+test('Cloudflare quota errors only send images to Groq with explicit fallback enabled', async t => {
+  const original = global.fetch;
+  const routes = [];
+  t.mock.method(global, 'fetch', async (address, options) => {
+    if (address.startsWith('http://127.0.0.1:')) return original(address, options);
+    routes.push([new URL(address).hostname, options.headers.Authorization]);
+    if (address.includes('api.cloudflare.com')) return new Response('', { status: 429 });
+    return Response.json({ choices: [{ message: { content: 'Sample sketch' } }] });
+  });
+  for (const enabled of [false, true]) {
+    const url = await listen(t, createServer({ ...cfEnv, CLOUDFLARE_GROQ_FALLBACK: String(enabled) }));
+    const response = await post(url, { imageDataUrl }, '/api/vision/analyze');
+    assert.equal(response.status, enabled ? 200 : 429);
+  }
+  assert.deepEqual(routes, [
+    ['api.cloudflare.com', 'Bearer test-cloud-token'],
+    ['api.cloudflare.com', 'Bearer test-cloud-token'],
+    ['api.groq.com', 'Bearer test-backup']
+  ]);
+});

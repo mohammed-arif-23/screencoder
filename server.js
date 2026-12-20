@@ -44,6 +44,24 @@ function isVisionCapableModel(modelId) {
 }
 
 function buildModelConfig(env = {}) {
+  const account = env.CLOUDFLARE_ACCOUNT_ID?.trim();
+  const token = env.CLOUDFLARE_API_TOKEN?.trim();
+  if (account || token) {
+    if (!/^[a-f0-9]{32}$/i.test(account || '') || !token || token.startsWith('cfk_')) {
+      throw new Error('Set a 32-digit hexadecimal CLOUDFLARE_ACCOUNT_ID and a scoped CLOUDFLARE_API_TOKEN together. Global keys are unsupported.');
+    }
+    const model = env.CLOUDFLARE_MODEL?.trim() || '@cf/google/gemma-4-26b-a4b-it';
+    const timeoutMs = Number(env.CLOUDFLARE_TIMEOUT_MS) || 20000;
+    const maxTokens = Number(env.CLOUDFLARE_MAX_TOKENS) || 4000;
+    const groqFallback = env.CLOUDFLARE_GROQ_FALLBACK === 'true' && env.GROQ_API_KEY
+      ? { baseURL: groqBaseURL, apiKey: env.GROQ_API_KEY, timeoutMs, maxTokens }
+      : null;
+    return {
+      cloudflare: true, apiKey: token, timeoutMs, maxTokens, groqFallback,
+      baseURL: 'https://api.cloudflare.com/client/v4/accounts/' + account + '/ai/v1',
+      textModel: model, visionModel: model, visionFallbacks: []
+    };
+  }
   const rawBase = env.FREELLM_BASE_URL || env.OPENAI_BASE_URL || (env.GROQ_API_KEY ? groqBaseURL : (env.OPENAI_API_KEY ? 'https://api.openai.com/v1' : ''));
   const baseURL = rawBase.replace(/\/+$/, '');
   const isGroq = baseURL === groqBaseURL;
@@ -303,13 +321,20 @@ function modelErrors(design, image, plan) {
   return errors;
 }
 
+function publicBase(config) {
+  return config.cloudflare ? 'https://api.cloudflare.com' : config.baseURL;
+}
+
 async function fetchModels(config, { visionOnly = false, availableOnly = false } = {}) {
   if (!config.baseURL) {
     throw new RequestError(503, 'No LLM provider configured. Set FREELLM_BASE_URL or OPENAI_BASE_URL.');
   }
   let response;
   try {
-    response = await fetch(config.baseURL + '/models', {
+    const url = config.cloudflare
+      ? config.baseURL.replace(/\/v1$/, '/models/search') + '?name=' + encodeURIComponent(config.visionModel)
+      : config.baseURL + '/models';
+    response = await fetch(url, {
       method: 'GET',
       headers: authHeaders(config),
       signal: AbortSignal.timeout(Math.min(config.timeoutMs, 10000))
@@ -321,7 +346,12 @@ async function fetchModels(config, { visionOnly = false, availableOnly = false }
     throw new RequestError(502, 'The model provider rejected /models. Check its configuration.');
   }
   const payload = await response.json();
-  const rawModels = Array.isArray(payload.data) ? payload.data : [];
+  if (config.cloudflare && payload.success === false) throw new RequestError(502, 'Cloudflare model discovery failed.');
+  const rawModels = config.cloudflare
+    ? (payload.result || []).filter(m => m.name === config.visionModel).map(m => ({
+        id: m.name, owned_by: 'cloudflare', supports_vision: true
+      }))
+    : Array.isArray(payload.data) ? payload.data : [];
   let models = rawModels.map(m => ({
     id: m.id,
     name: m.name || m.id,
@@ -334,7 +364,7 @@ async function fetchModels(config, { visionOnly = false, availableOnly = false }
   if (availableOnly) models = models.filter(m => m.available);
   if (visionOnly) models = models.filter(m => m.isVision);
   return {
-    baseURL: config.baseURL,
+    baseURL: publicBase(config),
     defaultTextModel: config.textModel,
     defaultVisionModel: config.visionModel,
     visionFallbacks: config.visionFallbacks,
@@ -345,11 +375,15 @@ async function fetchModels(config, { visionOnly = false, availableOnly = false }
 }
 
 async function requestChatCompletion(config, modelName, messages, maxTokens = 4000) {
+  if (config.cloudflare && modelName !== config.visionModel) {
+    throw new RequestError(400, 'Use the configured Cloudflare model.');
+  }
   const isGroqVision = config.baseURL === groqBaseURL && modelName === groqVisionModel;
   const body = {
     model: modelName,
     messages,
-    max_tokens: isGroqVision ? Math.min(maxTokens, 4000) : maxTokens,
+    ...(config.cloudflare ? { chat_template_kwargs: { enable_thinking: false } } : {}),
+    max_tokens: config.cloudflare ? Math.min(config.maxTokens, maxTokens) : isGroqVision ? Math.min(maxTokens, 4000) : maxTokens,
     ...(isGroqVision ? { reasoning_effort: 'none' } : {})
   };
   let response;
@@ -365,6 +399,13 @@ async function requestChatCompletion(config, modelName, messages, maxTokens = 40
   }
 
   if (!response.ok) {
+    if (config.cloudflare) {
+      const hint = {
+        401: 'Check the Workers AI token.', 403: 'Check the account ID and Workers AI permissions.',
+        429: 'Workers AI quota or rate limit reached.', 400: 'Check the model and image format.'
+      }[response.status] || 'Check Workers AI availability and model configuration.';
+      throw new RequestError(response.status === 429 ? 429 : 502, 'Cloudflare HTTP ' + response.status + '. ' + hint);
+    }
     let detail = '';
     try {
       const errBody = await response.json();
@@ -394,7 +435,7 @@ async function requestChatCompletion(config, modelName, messages, maxTokens = 40
     payload,
     model: modelName,
     servedModel: typeof payload.model === 'string' ? payload.model : modelName,
-    routedVia: response.headers.get('X-Routed-Via') || (isGroqVision ? 'groq/' + modelName : null)
+    routedVia: config.cloudflare ? 'cloudflare' : response.headers.get('X-Routed-Via') || (isGroqVision ? 'groq/' + modelName : null)
   };
 }
 
@@ -881,7 +922,7 @@ function sanitizeDesign(design, image, plan) {
 
 async function generateWithModel(config, prompt, image, options = {}) {
   const useVision = Boolean(image || options.useVision);
-  const modelChain = useVision
+  const modelChain = useVision || config.cloudflare
     ? getVisionChain(config, options.model)
     : [{ config, modelName: options.model || config.textModel }];
   const description = prompt || 'Create a mobile-friendly screen from the reference image.';
@@ -1084,7 +1125,7 @@ function createServer(env = process.env) {
         return sendJSON(res, 200, {
           status: 'ok',
           freeLlm: {
-            baseURL: model.baseURL || null,
+            baseURL: publicBase(model) || null,
             apiKeyConfigured: Boolean(model.apiKey),
             reachable,
             error,
@@ -1173,3 +1214,4 @@ module.exports = {
   sanitizeDesign,
   modelErrors
 };
+

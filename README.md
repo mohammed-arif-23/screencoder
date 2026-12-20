@@ -21,11 +21,19 @@ Open [http://localhost:3000](http://localhost:3000). **Use sample** loads the in
 
 Compare the draft with the sketch for content and hierarchy. Check that changing one component leaves its siblings intact, cards stack and controls stay usable at 375 px, and the saved document restores the changes. The registration button is a visual prototype control. Booking, sign-in, and checkout require application logic.
 
-## Connect free vision models (FreeLLMAPI / Groq)
+## Cloudflare Workers AI
+
+Copy the blank settings from [.env.example](.env.example) to the server's local `.env`. Keep secrets out of Git and browser code. In the [Workers AI dashboard](https://dash.cloudflare.com/), copy your account ID and create a scoped [Workers AI API token](https://developers.cloudflare.com/workers-ai/get-started/rest-api/) with Workers AI Read and Edit. Set both Cloudflare fields, then restart with `npm start`. A partial configuration or global key prevents startup.
+
+Cloudflare takes precedence over the desktop gateway. The default model is Gemma 4 26B. For a quick check, open `/api/health` to verify model discovery, then use **Generate draft** with the included sketch and Detailed layout off. Discovery alone does not test generation. Detailed mode uses extra calls.
+
+To allow Groq to receive prompts and images when Cloudflare fails, set `GROQ_API_KEY` and `CLOUDFLARE_GROQ_FALLBACK=true`. With both Cloudflare fields blank and only a Groq key configured, Groq runs directly. To use the offline sample, leave all provider credentials and URLs unset.
+
+## Alternative providers (FreeLLMAPI / Groq)
 
 The server accepts FreeLLMAPI, Groq, or any OpenAI-compatible Chat Completions endpoint. Copy `.env.example` to `.env` (or export variables in your shell / hosting provider). The sample and offline editor still work without an AI provider.
 
-**FreeLLMAPI (recommended):**
+**FreeLLMAPI:**
 
 Run the FreeLLMAPI desktop gateway and copy its unified API key from the Keys page. Set the base URL to the port shown in the app. Both configured Gemini Flash-Lite models support image inputs and have free-tier access, subject to provider quotas.
 
@@ -48,8 +56,8 @@ Expand **Analyze image** in the sketch panel to describe photographs, drawings, 
 
 ## API and validation
 
-- `GET /api/health` returns server status, FreeLLM API reachability, active default text/vision models, and available model counts.
-- `GET /api/models` proxies `/models` from FreeLLM API with `isVision` metadata. Supports `?vision=true` and `?available=true`.
+- `GET /api/health` returns server status, provider reachability, active default text/vision models, and available model counts.
+- `GET /api/models` lists the configured Cloudflare model or proxies the provider model catalog with `isVision` metadata. Supports `?vision=true` and `?available=true`.
 - `POST /api/vision/analyze` accepts `{ "imageDataUrl": "data:image/png;base64,..." }` (or `imageBase64` / `imageUrl`), optional `prompt`, and optional `model`. It supports general image description, text extraction and visual questions and returns `{ "analysis": "...", "model": "...", "servedModel": "...", "routedVia": "...", "usage": {...}, "warnings": [] }`.
 - `POST /api/generate` accepts `{ "prompt": "...", "imageDataUrl": "data:image/png;base64,..." }` (or `imageBase64` / `imageUrl`), optional `model`, and optional `useVision`. Returns `{ "design": {...}, "model": "...", "usedVision": true|false, "warnings": [] }`. When an image is supplied, it automatically routes through the vision model and fallback chain. With no configured model, text-only calls use local templates and image calls report that model setup is needed.
 - `POST /api/validate` accepts a design document directly and returns `{ "valid": true, "errors": [] }`.
@@ -70,3 +78,4 @@ Use **Export HTML / CSS** in the editor toolbar to download a standalone respons
 ```sh
 npm test
 ```
+
