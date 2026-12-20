@@ -19,6 +19,7 @@
   const VERSION = '1.0';
 
   const CONTAINER_TYPES = ['section', 'card'];
+  const ICON_NAMES = ['search', 'home', 'people', 'briefcase', 'message', 'bell', 'image', 'video', 'edit', 'bookmark', 'calendar', 'menu', 'arrow', 'more', 'heart', 'share', 'user', 'globe', 'chevron', 'plus', 'check', 'close', 'refresh'];
 
   const TYPES = {
     heading: {
@@ -41,15 +42,30 @@
       container: false,
       props: {
         label: { type: 'string', required: true, default: 'Click', max: 80 },
-        variant: { type: 'string', enum: ['primary', 'secondary'], default: 'primary' }
+        variant: { type: 'string', enum: ['primary', 'secondary', 'ghost'], default: 'primary' },
+        icon: { type: 'string', enum: ICON_NAMES }
       }
     },
+    input: {
+      label: 'Input', container: false,
+      props: {
+        placeholder: { type: 'string', default: 'Enter text', max: 120 },
+        kind: { type: 'string', enum: ['text', 'search'], default: 'text' }
+      }
+    },
+    icon: {
+      label: 'Icon', container: false,
+      props: { name: { type: 'string', enum: ICON_NAMES, default: 'plus' } }
+    },
+    divider: { label: 'Divider', container: false, props: {} },
     image: {
       label: 'Image',
       container: false,
       props: {
-        src: { type: 'src', required: false, default: '', max: 4096 },
-        alt: { type: 'string', required: false, default: 'Image', max: 200 }
+        src: { type: 'src', required: false, default: '', max: 300000 },
+        alt: { type: 'string', required: false, default: 'Image', max: 200 },
+        assetId: { type: 'string', max: 80 },
+        crop: { type: 'crop' }
       }
     },
     section: {
@@ -75,6 +91,24 @@
     direction: 'column',
     borderRadius: 0,
     width: ''
+  };
+
+  const STYLE_SPECS = {
+    color: { type: 'color' }, backgroundColor: { type: 'color' }, borderColor: { type: 'color' },
+    fontSize: { type: 'number', min: 8, max: 120 }, fontWeight: { type: 'number', min: 100, max: 900 },
+    padding: { type: 'number', min: 0, max: 200 }, paddingX: { type: 'number', min: 0, max: 200 }, paddingY: { type: 'number', min: 0, max: 200 },
+    gap: { type: 'number', min: 0, max: 200 }, borderRadius: { type: 'number', min: 0, max: 500 },
+    borderWidth: { type: 'number', min: 0, max: 12 }, height: { type: 'number', min: 0, max: 1600 },
+    minHeight: { type: 'number', min: 0, max: 1600 }, flexGrow: { type: 'number', min: 0, max: 10 },
+    lineHeight: { type: 'number', min: 0.8, max: 3 }, aspectRatio: { type: 'number', min: 0.1, max: 15 },
+    width: { type: 'string', max: 40 }, gridColumns: { type: 'string', max: 60 },
+    direction: { type: 'string', enum: ['column', 'row', 'grid'] },
+    alignment: { type: 'string', enum: ['left', 'center', 'right'] },
+    alignItems: { type: 'string', enum: ['start', 'center', 'end', 'stretch'] },
+    justify: { type: 'string', enum: ['start', 'center', 'end', 'between'] },
+    responsive: { type: 'string', enum: ['stack', 'keep'] },
+    fit: { type: 'string', enum: ['cover', 'contain'] },
+    textAlign: { type: 'string', enum: ['left', 'center', 'right'] }
   };
 
   let idCounter = 0;
@@ -144,9 +178,9 @@
   }
 
   function isValidSrc(v) {
-    if (typeof v !== 'string' || v.length > 4096) return false;
+    if (typeof v !== 'string' || v.length > 300000) return false;
     if (v === '') return true;
-    if (/^data:image\//.test(v)) return true;
+    if (/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(v)) return true;
     // Must be absolute URL (with protocol)
     if (!/^https?:\/\//i.test(v)) return false;
     try {
@@ -155,6 +189,13 @@
     } catch (e) {
       return false;
     }
+  }
+
+  function isValidCrop(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+    const { x, y, width, height } = value;
+    return [x, y, width, height].every(Number.isFinite) && x >= 0 && y >= 0 &&
+      width > 0 && height > 0 && x + width <= 1000 && y + height <= 1000;
   }
 
   function checkValue(value, spec, path, errors) {
@@ -184,6 +225,8 @@
       if (!isValidColor(value)) errors.push(path + ': not a valid color (' + value + ')');
     } else if (spec.type === 'src') {
       if (!isValidSrc(value)) errors.push(path + ': not a valid image source');
+    } else if (spec.type === 'crop') {
+      if (!isValidCrop(value)) errors.push(path + ': expected a valid normalized image crop');
     }
   }
 
@@ -211,6 +254,7 @@
 
     const def = TYPES[comp.type];
     checkValue(comp.source, { type: 'string', max: 240 }, path + '.source', errors);
+    checkValue(comp.region, { type: 'string', max: 80 }, path + '.region', errors);
     for (const key of ['props', 'style']) {
       const value = comp[key];
       if (value !== undefined && (!value || typeof value !== 'object' || Array.isArray(value))) {
@@ -226,28 +270,14 @@
 
     // Style
     const style = comp.style && typeof comp.style === 'object' ? comp.style : {};
-    const styleSpecs = {
-      color: { type: 'color' },
-      backgroundColor: { type: 'color' },
-      fontSize: { type: 'number', min: 8, max: 120 },
-      fontWeight: { type: 'number', min: 100, max: 900 },
-      padding: { type: 'number', min: 0, max: 200 },
-      gap: { type: 'number', min: 0, max: 200 },
-      borderRadius: { type: 'number', min: 0, max: 100 },
-      width: { type: 'string', max: 40 }
-    };
-    Object.keys(styleSpecs).forEach(function (key) {
+    Object.keys(STYLE_SPECS).forEach(function (key) {
       if (style[key] !== undefined) {
-        checkValue(style[key], styleSpecs[key], path + '.style.' + key, errors);
+        checkValue(style[key], STYLE_SPECS[key], path + '.style.' + key, errors);
       }
     });
-    if (style.alignment !== undefined &&
-        ['left', 'center', 'right'].indexOf(style.alignment) === -1) {
-      errors.push(path + '.style.alignment: must be left, center or right');
-    }
-    if (style.direction !== undefined &&
-        ['column', 'row'].indexOf(style.direction) === -1) {
-      errors.push(path + '.style.direction: must be column or row');
+    if (style.gridColumns !== undefined && style.gridColumns !== '' &&
+        !/^([1-9]\d?(\.\d+)?fr)(\s+([1-9]\d?(\.\d+)?fr)){1,3}$/.test(style.gridColumns)) {
+      errors.push(path + '.style.gridColumns: use 2–4 fractional columns, such as "1fr 2.5fr 1.4fr"');
     }
     if (style.width !== '' && style.width !== undefined) {
       const w = String(style.width);
@@ -333,6 +363,9 @@
   return {
     VERSION: VERSION,
     TYPES: TYPES,
+    STYLE_SPECS: STYLE_SPECS,
+    ICON_NAMES: ICON_NAMES,
+    isValidCrop: isValidCrop,
     isContainer: isContainer,
     createComponent: createComponent,
     createDesign: createDesign,

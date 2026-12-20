@@ -36,8 +36,16 @@
               </div>
               <input id="sketch-file" type="file" accept="image/png,image/jpeg,image/webp" hidden>
               <label for="prompt">Draft brief</label>
-              <textarea id="prompt" rows="3" maxlength="4000">Create a mobile-friendly college event registration page from the sketch.</textarea>
+              <textarea id="prompt" rows="3" maxlength="4000">Rebuild the reference as an editable, responsive interface. Preserve its visible layout, content and visual hierarchy.</textarea>
+              <label class="field-toggle"><input id="detailed-mode" type="checkbox"> Detailed layout pass (dense screenshots)</label>
               <button class="primary full" data-action="generate">Generate draft</button>
+              <details class="image-analysis">
+                <summary>Analyze image</summary>
+                <label for="image-question">Question (optional)</label>
+                <textarea id="image-question" rows="2" maxlength="4000" placeholder="Ask about anything visible in the image"></textarea>
+                <button class="full" data-action="analyze">Analyze</button>
+                <p id="analysis-result" role="status"></p>
+              </details>
             </section>
 
             <section class="panel">
@@ -77,6 +85,7 @@
             <div class="file-actions actions">
               <button data-action="import">Import JSON</button>
               <button data-action="export">Export JSON</button>
+              <button class="primary full" data-action="export-html">Export HTML / CSS</button>
               <input id="design-file" type="file" accept=".json,application/json" hidden>
             </div>
           </aside>
@@ -94,6 +103,8 @@
     const sketchImage = get('#sketch-image');
     const sketchCaption = get('#sketch-caption');
     const generateButton = get('[data-action="generate"]');
+    const analyzeButton = get('[data-action="analyze"]');
+    const analysisResult = get('#analysis-result');
     const sketchFileInput = get('#sketch-file');
     const jsonFileInput = get('#design-file');
     const componentPicker = get('#add-component select');
@@ -107,7 +118,9 @@
     let revision = 0;
     let sketchFile = null;
     let sketchObjectUrl = null;
+    let sketchRevision = 0;
     let generating = false;
+    let analyzing = false;
 
     for (const [type, def] of Object.entries(schema.TYPES)) {
       componentPicker.add(new Option(def.label, type));
@@ -174,7 +187,7 @@
         const heading = component.children?.find(child => child.type === 'heading');
         if (heading?.props?.text) return heading.props.text;
       }
-      return component.props?.text || component.props?.label || component.props?.alt ||
+      return component.props?.text || component.props?.label || component.props?.alt || component.props?.placeholder || component.props?.name ||
         schema.TYPES[component.type].label;
     }
 
@@ -221,7 +234,7 @@
           button.setAttribute('aria-pressed', String(selectedId === component.id));
           icon.className = 'layer-icon';
           icon.setAttribute('aria-hidden', 'true');
-          icon.textContent = { section: '▤', card: '▣', heading: 'H', text: '≡', button: '▰', image: '▧' }[component.type];
+          icon.textContent = { section: '▤', card: '▣', heading: 'H', text: '≡', button: '▰', image: '▧', input: '⌕', icon: '✦', divider: '—' }[component.type];
           label.textContent = labelFor(component);
           button.append(icon, label);
           button.addEventListener('click', () => {
@@ -280,6 +293,7 @@
       const fields = document.createElement('div');
       fields.className = 'fields';
       for (const [key, spec] of Object.entries(schema.TYPES[component.type].props)) {
+        if (key === 'crop' || key === 'assetId') continue;
         const labels = { level: 'Heading level', label: 'Button label', src: 'Image URL', alt: 'Image description' };
         addField(fields, component, 'props', key, labels[key] || key[0].toUpperCase() + key.slice(1), spec);
       }
@@ -289,15 +303,31 @@
         ['fontSize', 'Font size (px)', { type: 'number', min: 8, max: 120 }],
         ['fontWeight', 'Font weight', { type: 'number', min: 100, max: 900 }],
         ['padding', 'Padding (px)', { type: 'number', min: 0, max: 200 }],
-        ['borderRadius', 'Corner radius (px)', { type: 'number', min: 0, max: 100 }],
-        ['width', 'Width', { placeholder: '240px or 100%' }]
+        ['borderRadius', 'Corner radius (px)', schema.STYLE_SPECS.borderRadius],
+        ['width', 'Width', { placeholder: '240px or 100%' }],
+        ['height', 'Height (px)', schema.STYLE_SPECS.height],
+        ['minHeight', 'Minimum height (px)', schema.STYLE_SPECS.minHeight],
+        ['paddingX', 'Horizontal padding (px)', schema.STYLE_SPECS.paddingX],
+        ['paddingY', 'Vertical padding (px)', schema.STYLE_SPECS.paddingY],
+        ['borderColor', 'Border colour', { placeholder: '#dce2db' }],
+        ['borderWidth', 'Border width (px)', schema.STYLE_SPECS.borderWidth],
+        ['flexGrow', 'Flex grow', schema.STYLE_SPECS.flexGrow],
+        ['textAlign', 'Text alignment', schema.STYLE_SPECS.textAlign],
+        ['lineHeight', 'Line height', schema.STYLE_SPECS.lineHeight]
       ];
       if (schema.isContainer(component.type)) {
         styleFields.push(
-          ['direction', 'Stack direction', { enum: ['column', 'row'] }],
+          ['direction', 'Layout', schema.STYLE_SPECS.direction],
+          ['gridColumns', 'Grid columns', { placeholder: '1fr 2.5fr 1.4fr' }],
           ['alignment', 'Alignment', { enum: ['left', 'center', 'right'] }],
+          ['alignItems', 'Item alignment', schema.STYLE_SPECS.alignItems],
+          ['justify', 'Distribution', schema.STYLE_SPECS.justify],
+          ['responsive', 'Mobile layout', schema.STYLE_SPECS.responsive],
           ['gap', 'Gap (px)', { type: 'number', min: 0, max: 200 }]
         );
+      }
+      if (component.type === 'image') {
+        styleFields.push(['aspectRatio', 'Aspect ratio', schema.STYLE_SPECS.aspectRatio], ['fit', 'Image fit', schema.STYLE_SPECS.fit]);
       }
       for (const [key, label, spec] of styleFields) addField(fields, component, 'style', key, label, spec);
       properties.append(fields);
@@ -399,6 +429,8 @@
       sketchObjectUrl = file ? URL.createObjectURL(file) : null;
       sketchImage.src = sketchObjectUrl || root.dataset.sketch;
       sketchCaption.textContent = file ? file.name : 'Campus Build Day · sample sketch';
+      sketchRevision += 1;
+      analysisResult.textContent = '';
     }
 
     async function imageData() {
@@ -414,17 +446,68 @@
       });
     }
 
+    async function decodeImage(dataUrl) {
+      const source = new Image();
+      source.src = dataUrl;
+      await source.decode();
+      return source;
+    }
+
+    async function optimizedImageData(dataUrl) {
+      const source = await decodeImage(dataUrl);
+      const scale = Math.min(1, 2000 / Math.max(source.naturalWidth, source.naturalHeight));
+      if (scale === 1) return dataUrl;
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.round(source.naturalWidth * scale);
+      canvas.height = Math.round(source.naturalHeight * scale);
+      canvas.getContext('2d').drawImage(source, 0, 0, canvas.width, canvas.height);
+      return canvas.toDataURL('image/jpeg', 0.92);
+    }
+
+    async function embedImageCrops(next, original) {
+      const source = await decodeImage(original);
+      const canvas = document.createElement('canvas');
+      function visit(components) {
+        for (const component of components) {
+          const crop = component.type === 'image' && component.props?.crop;
+          if (crop && !component.props.src) {
+            const { x, y, width, height } = crop;
+            const sx = x * source.naturalWidth / 1000;
+            const sy = y * source.naturalHeight / 1000;
+            const sw = width * source.naturalWidth / 1000;
+            const sh = height * source.naturalHeight / 1000;
+            const scale = Math.min(1, 720 / Math.max(sw, sh));
+            canvas.width = Math.max(1, Math.round(sw * scale));
+            canvas.height = Math.max(1, Math.round(sh * scale));
+            canvas.getContext('2d').drawImage(source, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+            let quality = 0.84;
+            let url = canvas.toDataURL('image/jpeg', quality);
+            while (url.length > 300000 && quality > 0.25) {
+              quality -= 0.1;
+              url = canvas.toDataURL('image/jpeg', quality);
+            }
+            if (url.length <= 300000) component.props.src = url;
+          }
+          if (component.children) visit(component.children);
+        }
+      }
+      visit(next.screen.components);
+    }
+
     async function generate() {
       if (generating || !mayReplace()) return;
       const requestedRevision = revision;
+      const requestedSketch = sketchRevision;
+      const detailed = Boolean(get('#detailed-mode')?.checked);
       generating = true;
       generateButton.disabled = true;
-      notify('Generating an editable draft…');
+      notify(detailed ? 'Reading the reference and building its detailed layout…' : 'Generating draft…');
       try {
+        const original = await imageData();
         const response = await fetch('/api/generate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ prompt: get('#prompt').value.trim(), imageDataUrl: await imageData() })
+          body: JSON.stringify({ prompt: get('#prompt').value.trim(), imageDataUrl: await optimizedImageData(original), detailed })
         });
         if (!response.headers.get('Content-Type')?.includes('application/json')) {
           throw new Error('Start the ScreenCoder server to generate from an image, or choose Use sample.');
@@ -432,18 +515,52 @@
         const result = await response.json();
         if (!response.ok) throw new Error(result.error || 'Generation failed. Try again.');
         const next = parseDesign(JSON.stringify(result.design));
+        await embedImageCrops(next, original);
         if (requestedRevision !== revision) {
           notify('The design changed while generation was running. Generate again to replace it.', true);
           return;
         }
+        if (requestedSketch !== sketchRevision) {
+          notify('The reference image changed during generation. Generate again for the new image.', true);
+          return;
+        }
         replaceDesign(next);
         setMode('edit');
-        notify(result.warnings?.join(' ') || 'Draft ready. Select a component to see its source in the sketch.');
+        const model = result.servedModel || result.model;
+        notify(['Draft ready' + (model ? ' using ' + model + '.' : '.'), ...(result.warnings || [])].join(' '));
       } catch (error) {
         notify(error.message, true);
       } finally {
         generating = false;
         generateButton.disabled = false;
+      }
+    }
+
+    async function analyze() {
+      if (analyzing) return;
+      const requestedSketch = sketchRevision;
+      analyzing = true;
+      analyzeButton.disabled = true;
+      analysisResult.textContent = 'Analyzing image…';
+      try {
+        const response = await fetch('/api/vision/analyze', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ prompt: get('#image-question').value.trim(), imageDataUrl: await imageData() })
+        });
+        if (requestedSketch !== sketchRevision) return;
+        if (!response.headers.get('Content-Type')?.includes('application/json')) {
+          throw new Error('Start the ScreenCoder server to analyze an image.');
+        }
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Image analysis failed. Try again.');
+        if (requestedSketch !== sketchRevision) return;
+        analysisResult.textContent = [result.analysis, 'Model: ' + (result.servedModel || result.model), ...(result.warnings || [])].join('\n\n');
+      } catch (error) {
+        if (requestedSketch === sketchRevision) analysisResult.textContent = error.message;
+      } finally {
+        analyzing = false;
+        analyzeButton.disabled = false;
       }
     }
 
@@ -454,6 +571,47 @@
       link.download = 'screen-design.json';
       link.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    async function buildHTML() {
+      const stylesheet = new URL('design.css', document.querySelector('link[rel="stylesheet"]').href);
+      const response = await fetch(stylesheet);
+      if (!response.ok) throw new Error('Could not load interface styles.');
+      const css = await response.text();
+      const exported = document.implementation.createHTMLDocument(design.meta.name);
+      exported.documentElement.lang = 'en';
+      const charset = exported.createElement('meta');
+      charset.setAttribute('charset', 'utf-8');
+      exported.head.prepend(charset);
+      const viewport = exported.createElement('meta');
+      viewport.name = 'viewport';
+      viewport.content = 'width=device-width, initial-scale=1';
+      exported.head.append(viewport);
+      const style = exported.createElement('style');
+      style.textContent = `:root { font-family: "Instrument Sans", system-ui, sans-serif; font-size: 14px; color: #202c27; --line: #dce2db; --green: #1b4738; --accent: #e7efe8; --muted: #53645c; }\nbody { margin: 0; background: #f5f6f2; }\n.sc-export-frame { max-width: 1440px; margin-inline: auto; container-type: inline-size; }\n${css}`;
+      exported.head.append(style);
+      const main = exported.createElement('main');
+      main.className = 'sc-export-frame';
+      renderer.makeRenderer(exported).renderPage(design, main);
+      for (const element of main.querySelectorAll('[data-sc-id]')) element.removeAttribute('data-sc-id');
+      exported.body.append(main);
+      return '<!doctype html>\n' + exported.documentElement.outerHTML;
+    }
+
+    async function exportHTML() {
+      try {
+        const html = await buildHTML();
+        const link = document.createElement('a');
+        const url = URL.createObjectURL(new Blob([html], { type: 'text/html;charset=utf-8' }));
+        const name = design.meta.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'screen-design';
+        link.href = url;
+        link.download = name + '.html';
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        notify('HTML and CSS exported as a standalone page.');
+      } catch (error) {
+        notify(error.message, true);
+      }
     }
 
     const actions = {
@@ -477,6 +635,7 @@
       },
       import: () => jsonFileInput.click(),
       export: exportJSON,
+      'export-html': exportHTML,
       upload: () => sketchFileInput.click(),
       sample() {
         if (!mayReplace()) return;
@@ -485,7 +644,8 @@
         setMode('edit');
         notify('Sample loaded. Select a component to compare it with the sketch.');
       },
-      generate
+      generate,
+      analyze
     };
 
     root.addEventListener('click', event => {
@@ -564,6 +724,7 @@
       getDesign: () => schema.deepClone(design),
       setDesign: next => replaceDesign(parseDesign(JSON.stringify(next))),
       exportJSON: () => JSON.stringify(design, null, 2),
+      exportHTML: buildHTML,
       importJSON: json => replaceDesign(parseDesign(json))
     };
   }

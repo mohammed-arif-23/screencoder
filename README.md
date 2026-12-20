@@ -21,40 +21,51 @@ Open [http://localhost:3000](http://localhost:3000). **Use sample** loads the in
 
 Compare the draft with the sketch for content and hierarchy. Check that changing one component leaves its siblings intact, cards stack and controls stay usable at 375 px, and the saved document restores the changes. The registration button is a visual prototype control. Booking, sign-in, and checkout require application logic.
 
-## Connect a vision model (Groq / FreeLLM API)
+## Connect free vision models (FreeLLMAPI / Groq)
 
-The server accepts Groq, FreeLLM API, or any OpenAI-compatible Chat Completions endpoint. Copy `.env.example` to `.env` (or export variables in your shell / hosting provider):
+The server accepts FreeLLMAPI, Groq, or any OpenAI-compatible Chat Completions endpoint. Copy `.env.example` to `.env` (or export variables in your shell / hosting provider). The sample and offline editor still work without an AI provider.
 
-**Groq (recommended fast free vision):**
-```sh
-export GROQ_API_KEY=your-groq-api-key-here
-npm start
-```
-When `GROQ_API_KEY` is set without a custom base URL, the server automatically uses `https://api.groq.com/openai/v1` and `qwen/qwen3.8-27b` for vision and text generation.
+**FreeLLMAPI (recommended):**
 
-**FreeLLM API / custom OpenAI-compatible endpoint:**
+Run the FreeLLMAPI desktop gateway and copy its unified API key from the Keys page. Set the base URL to the port shown in the app. Both configured Gemini Flash-Lite models support image inputs and have free-tier access, subject to provider quotas.
+
 ```sh
 export FREELLM_BASE_URL=http://127.0.0.1:31415/v1
 export FREELLM_API_KEY=your-freellmapi-key-here
-export FREELLM_TEXT_MODEL=auto
-export FREELLM_VISION_MODEL=qwen2.5-vl-72b
-export FREELLM_VISION_FALLBACKS=glm-4.6v-flash,llama-3.2-11b-vision
+export FREELLM_TEXT_MODEL=gemini-3.1-flash-lite
+export FREELLM_VISION_MODEL=gemini-3.1-flash-lite
+export FREELLM_VISION_FALLBACKS=gemini-3.5-flash-lite
 npm start
 ```
 
+For an independent backup, set a free-tier `GROQ_API_KEY` and `FREELLM_GROQ_FALLBACK=true`. If the configured FreeLLMAPI vision models fail, ScreenCoder can send the image to Groq's `qwen/qwen3.8-27b` directly. Without a custom base URL, a Groq key also supports standalone operation at `https://api.groq.com/openai/v1`.
+
+For other OpenAI-compatible providers, set the base URL, key, and model IDs supported by that provider. Vision requests are routed through the configured vision chain; specify an explicit `model` in an API request to test an individual model.
+
 Legacy `OPENAI_BASE_URL`, `OPENAI_API_KEY`, and `OPENAI_MODEL` variables are also supported as fallbacks. The backend sends the current prompt and sketch to the configured provider. Browser storage keeps the structured design in one local slot, including each component’s sketch source description. Uploaded sketch files stay in the current editor session and are omitted from saved or exported design files.
+
+Expand **Analyze image** in the sketch panel to describe photographs, drawings, screenshots, diagrams or documents and ask a question about the selected image. This action leaves the current design available for editing. **Generate draft** creates the structured interface from the same reference image.
 
 ## API and validation
 
 - `GET /api/health` returns server status, FreeLLM API reachability, active default text/vision models, and available model counts.
 - `GET /api/models` proxies `/models` from FreeLLM API with `isVision` metadata. Supports `?vision=true` and `?available=true`.
-- `POST /api/vision/analyze` accepts `{ "imageDataUrl": "data:image/png;base64,..." }` (or `imageBase64` / `imageUrl`), optional `prompt`, and optional `model`, and returns `{ "analysis": "...", "model": "...", "usage": {...}, "warnings": [] }`.
+- `POST /api/vision/analyze` accepts `{ "imageDataUrl": "data:image/png;base64,..." }` (or `imageBase64` / `imageUrl`), optional `prompt`, and optional `model`. It supports general image description, text extraction and visual questions and returns `{ "analysis": "...", "model": "...", "servedModel": "...", "routedVia": "...", "usage": {...}, "warnings": [] }`.
 - `POST /api/generate` accepts `{ "prompt": "...", "imageDataUrl": "data:image/png;base64,..." }` (or `imageBase64` / `imageUrl`), optional `model`, and optional `useVision`. Returns `{ "design": {...}, "model": "...", "usedVision": true|false, "warnings": [] }`. When an image is supplied, it automatically routes through the vision model and fallback chain. With no configured model, text-only calls use local templates and image calls report that model setup is needed.
 - `POST /api/validate` accepts a design document directly and returns `{ "valid": true, "errors": [] }`.
 
-The backend validates model output against the shared schema and retries malformed responses once with validation feedback. If the second response is invalid, the editor preserves the current design and lets you revise the brief and retry.
+The backend runs a two-stage vision pipeline by default for uploaded images (`detailed: true`):
 
-`src/schema.js` defines the document, `src/renderer.js` renders it, `src/editor.js` edits it, and `server.js` serves the editor and API.
+1. **Layout mapping:** identifies desktop columns, row hierarchy, substantive regions (with `minElements` counts), and photographic assets with normalized bounding boxes (`box_2d` / `crop`).
+2. **Flat-node generation & region repair:** generates compact flat-node JSON per region, compiles nested responsive grids with `public/design.css`, prunes accidental empty descendant containers, normalizes component type aliases, and validates each region independently. When a retry or fallback model is needed, validated regions are retained and only missing or incomplete regions (and missing image assets) are requested.
+
+New schema components include `input` (text/search), `icon`, `divider`, and responsive CSS `grid` layouts alongside `section`, `card`, `heading`, `text`, `button`, and `image`. Cropped photographs from the original image can be extracted into the exported design as embedded data URLs.
+
+The backend validates model output against the shared schema and retries malformed responses once per model with targeted feedback. A failed model or an invalid design after correction triggers the next configured vision model. If all configured models fail, the editor preserves the current design. AI responses also report `servedModel` and `routedVia` when the provider supplies routing information.
+
+Use **Export HTML / CSS** in the editor toolbar to download a standalone responsive HTML file with inline CSS from `public/design.css`, the same markup rendered by `src/renderer.js`, and embedded image assets. JSON export and import remain available for editing and versioning.
+
+`src/schema.js` defines the document, `src/renderer.js` renders it, `src/editor.js` edits and exports it, `public/design.css` provides shared interface styles, and `server.js` serves the editor and API.
 
 ```sh
 npm test
