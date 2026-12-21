@@ -65,6 +65,9 @@
           node.dataset.variant = props.variant || 'primary';
           if (props.icon) node.append(makeIcon(props.icon));
           node.append(doc.createTextNode(props.label ?? 'Button'));
+          if (style.textAlign) {
+            node.style.justifyContent = { left: 'flex-start', center: 'center', right: 'flex-end' }[style.textAlign] || '';
+          }
           break;
         case 'input': {
           node = doc.createElement('label');

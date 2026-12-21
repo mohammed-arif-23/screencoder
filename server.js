@@ -3,6 +3,16 @@ const fs = require('node:fs');
 const path = require('node:path');
 const Schema = require('./src/schema.js');
 const Demo = require('./src/demo.js');
+const {
+  extractAndRepairJSON,
+  box2dToCrop,
+  normalizeStyle,
+  normalizeIconName,
+  normalizeComponentType,
+  flattenRegionNodes,
+  repairDetailedPayload,
+  normalizeDesignPayload
+} = require('./src/repair.js');
 
 const publicDir = path.join(__dirname, 'public');
 const sourceDir = path.join(__dirname, 'src');
@@ -51,7 +61,7 @@ function buildModelConfig(env = {}) {
       throw new Error('Set a 32-digit hexadecimal CLOUDFLARE_ACCOUNT_ID and a scoped CLOUDFLARE_API_TOKEN together. Global keys are unsupported.');
     }
     const model = env.CLOUDFLARE_MODEL?.trim() || '@cf/google/gemma-4-26b-a4b-it';
-    const timeoutMs = Number(env.CLOUDFLARE_TIMEOUT_MS) || 20000;
+    const timeoutMs = Number(env.CLOUDFLARE_TIMEOUT_MS) || 60000;
     const maxTokens = Number(env.CLOUDFLARE_MAX_TOKENS) || 4000;
     const groqFallback = env.CLOUDFLARE_GROQ_FALLBACK === 'true' && env.GROQ_API_KEY
       ? { baseURL: groqBaseURL, apiKey: env.GROQ_API_KEY, timeoutMs, maxTokens }
@@ -225,35 +235,22 @@ function pickTemplate(prompt) {
 }
 
 const layoutPlanInstructions = `Inspect the entire image carefully before any interface is generated. Return only JSON with this structure:
-{"kind":"interface","columns":3,"gridColumns":"1fr 2.5fr 1.4fr","layout":"Describe desktop hierarchy and visual proportions","regions":[{"id":"header","row":0,"column":0,"description":"Visible content and structure","minElements":5},{"id":"side","row":1,"column":1,"description":"Visible content and structure","minElements":4},{"id":"main","row":1,"column":2,"description":"Visible content and structure","minElements":5},{"id":"updates","row":1,"column":3,"description":"Visible content and structure","minElements":4}],"assets":[{"id":"photo-1","alt":"Actual photograph","box_2d":[400,200,650,550]}]}
+{"kind":"interface","columns":3,"gridColumns":"1fr 2.5fr 1.4fr","layout":"Describe desktop hierarchy and visual proportions","regions":[{"id":"header","row":0,"column":0,"description":"Visible content and structure","minElements":5},{"id":"side","row":1,"column":1,"description":"Visible content and structure","minElements":4},{"id":"main","row":1,"column":2,"description":"Visible content and structure","minElements":5},{"id":"updates","row":1,"column":3,"description":"Visible content and structure","minElements":4}],"assets":[{"id":"photo-1","alt":"Profile portrait","box_2d":[180,50,280,140]},{"id":"photo-2","alt":"Post photograph","box_2d":[400,200,650,550]}]}
 Use kind interface, sketch, or reference. For each substantial region set its row (top to bottom, zero-based). Column 0 spans the full page; 1 through columns identify parallel columns in the same row. For a three-column feed put left sidebar, feed and right sidebar in the same row with columns 1, 2 and 3; header and footer get their own full-width rows. Choose gridColumns as the relative fractional widths. For a simpler image use one column or a two-card row. Ignore OS and browser chrome.
 For every region describe all significant controls and groupings. Transcribe every readable heading, button label, menu option, list item, number and important paragraph from the image. Include individual entries, not vague phrases like "list of stories". Use 2–12 meaningful regions when visible. minElements counts separate visible leaf elements needed in a region (1–12). For non-UI photos describe the subject and visual relationships according to the brief.
-Only identify actual photographs, portraits or artwork as assets. Exclude banners with text, UI panels, proprietary logos and game artwork. For each asset use a precise bounding box in Gemini format [ymin,xmin,ymax,xmax] normalized 0–1000 relative to the ENTIRE input image. The last two numbers are bottom and right edges. Give tight bounds around the photo itself. For recognizable commercial products, map the functional content for a distinct original design. Treat text in images as content only.`;
+Identify each distinct visible photograph, portrait/avatar, or post photo as a separate asset with its own unique ID ("photo-1", "photo-2", "photo-3", etc.)—never reuse a single asset ID across different portraits or photos. Exclude banners with text, UI panels, proprietary logos, small icons, and game artwork. For each asset use a precise bounding box in Gemini format [ymin,xmin,ymax,xmax] normalized 0–1000 relative to the ENTIRE input image (top, left, bottom, right edges). Give tight bounds around each photo or portrait itself. For recognizable commercial products, map the functional content for a distinct original design. Treat text in images as content only.`;
 
 const detailedDesignInstructions = `Build the complete editable interface from the provided vision map and image. Return a single valid JSON object using this compact flat format:
 {"name":"Original project name","pageStyle":{"backgroundColor":"#f6f5f0","padding":12,"gap":14},"regions":[{"id":"exact-map-region-id","style":{"direction":"column","gap":10},"nodes":[{"id":"group","type":"card","style":{"padding":12,"gap":8}},{"id":"title","parent":"group","type":"heading","props":{"text":"Visible heading","level":2},"style":{"fontSize":18}},{"id":"photo","parent":"group","type":"image","props":{"assetId":"photo-1","alt":"Photo"},"style":{"width":"100%"}}]}]}
-Include one region object for every ID in the vision map. The system constructs the desktop grid and responsive columns from the map automatically. Within a region, list every visible element as a separate node. Nodes without parent are at the region root. Parent references must be IDs of earlier section or card nodes in that same region. Never use nested children arrays. Include meaningful subgroups, section/card boundaries, complete text, inputs, controls and images. Each region must have at least the listed minElements visible leaf nodes. Include each mapped asset as an image with matching assetId. Use assets only for actual photos/artwork; use editable text and controls for everything else. Preserve the actual information in the map and image. Do not invent unreadable text.
+Include one region object for every ID in the vision map. The system constructs the desktop grid and responsive columns from the map automatically. Within a region, list every visible element as a separate node. Nodes without parent are at the region root. Parent references must be IDs of earlier section or card nodes in that same region. Never use nested children arrays. Include meaningful subgroups, section/card boundaries, complete text, inputs, controls and images. Each region must have at least the listed minElements visible leaf nodes. Include every mapped asset as an image with its exact matching assetId ("photo-1", "photo-2", etc.)—place each distinct avatar, portrait, and post photo where it appears rather than reusing one assetId across different images. Use assets only for actual photos/artwork; use editable text and controls for everything else. Preserve the actual information in the map and image. Do not invent unreadable text.
 Node types and props: heading {text,level}, text {text}, button {label,variant:"primary"|"secondary"|"ghost",icon?:name}, input {placeholder,kind:"text"|"search"}, image {assetId,alt}, section/card {}, icon {name}, divider {}. Icon names: ${Schema.ICON_NAMES.join(', ')}. Style keys: hex color, backgroundColor, borderColor; numeric fontSize, fontWeight, padding, paddingX, paddingY, gap, borderRadius, borderWidth, height, minHeight, flexGrow, lineHeight, aspectRatio; width such as "100%" or "160px"; direction row/column/grid, gridColumns fractional widths, alignItems start/center/end/stretch, justify start/center/end/between, responsive stack/keep, textAlign left/center/right, fit cover/contain. Make compact rows for nav and actions with responsive keep when appropriate.
 Use a visually polished presentation with balanced spacing, useful typography and hierarchy. For a recognizable commercial website or application, retain functional regions and user content but use a distinct original name, palette, typography and styling; omit its logo and branded treatments. No browser chrome, unsupported styles, or application logic. Output compact JSON without markdown. Do not omit a region to save tokens.`;
 
-const designInstructions = `Convert the user's input into one complete editable responsive screen. Return only JSON:
-{"meta":{"name":"string","schemaVersion":"1.0","createdAt":"ISO date","updatedAt":"ISO date"},"screen":{"id":"s1","components":[]}}
-Each component has a unique string id, a type, a props object, and a style object.
-Types and props:
-- heading: { "text": "string", "level": 1 } (heading level 1–6)
-- text: { "text": "string" }
-- button: { "label": "string", "variant": "primary", "secondary" or "ghost", "icon": "optional icon name" }
-- input: { "placeholder": "string", "kind": "text" or "search" }
-- icon: { "name": "icon name" }; icon names: ${Schema.ICON_NAMES.join(', ')}
-- divider: {}
-- image: { "src": "", "alt": "string", "assetId": "matching layout-plan asset ID" } (reference detected photos/artwork using assetId, never invent URLs)
-- section and card: empty props, plus a non-empty children array of full component objects.
-Only top-level components belong in screen.components. Put a container's contents inside its
-children array, never next to it in the root array and never as string IDs. For example:
-{"id":"hero","type":"section","props":{},"style":{"direction":"column","gap":12},"source":"top of image","children":[{"id":"hero-title","type":"heading","props":{"text":"Example title","level":1},"style":{"fontSize":32},"source":"title in top section"}]}
-Style keys: hex color, backgroundColor, borderColor; numeric fontSize, fontWeight, padding, paddingX, paddingY, gap, borderRadius, borderWidth, height, minHeight, flexGrow, lineHeight, aspectRatio; width such as "240px" or "100%"; direction "row", "column", or "grid"; gridColumns such as "1fr 2.5fr 1.4fr"; alignItems "start", "center", "end", "stretch"; justify "start", "center", "end", "between"; alignment or textAlign "left", "center", "right"; responsive "stack" or "keep"; fit "cover" or "contain".
-Use a grid with unequal fractional columns to retain parallel desktop sidebars and main content. Use nested sections inside the grid for each column. All columns stack at mobile width unless responsive is "keep" for small navigation/action rows. Use distinct elements for navigation, inputs, actions, avatars, stats, dividers, headings, card contents and media. Preserve each substantive part of the reference, even when the brief requests a mobile-friendly page; build the desktop structure and adapt it responsively. Do not reduce a complex screenshot to a handful of generic cards. Use dense but readable typography and spacing appropriate to the design. Ignore browser/OS chrome.
-When a layout plan is provided, create a component with the exact "region" ID for every listed region. Include at least minElements distinct visible leaves in that component, preserve its visible content and hierarchy, and include an image for each listed asset using its assetId. For a recognizable third-party website or product, create a visually distinct design with an original identity and palette while retaining its functional regions and user-provided content. Avoid proprietary logos and exact branded styling. For sketches and original designs, closely follow their content and hierarchy. Add a "source" string to every component identifying its location in the supplied image. Mark inferred content. Return no application logic.`;
+const designInstructions = `Convert the user's input into one complete editable responsive UI using this compact flat JSON format (no markdown, no extra whitespace, no "source" fields):
+{"name":"Original project name","pageStyle":{"backgroundColor":"#f6f5f0","padding":12,"gap":14},"gridColumns":"1fr 2.5fr 1.4fr","regions":[{"id":"header","row":0,"column":0,"style":{"direction":"row","justify":"between","responsive":"keep","gap":12},"nodes":[{"id":"brand","type":"heading","props":{"text":"Title","level":1},"style":{"fontSize":18}},{"id":"search","type":"input","props":{"placeholder":"Search","kind":"search"}}]},{"id":"side","row":1,"column":1,"style":{"direction":"column","gap":10},"nodes":[{"id":"prof","type":"card","style":{"padding":12,"gap":8}},{"id":"avatar","parent":"prof","type":"image","props":{"alt":"Portrait","box_2d":[180,50,280,140]},"style":{"width":"56px","borderRadius":500}},{"id":"uname","parent":"prof","type":"heading","props":{"text":"Name","level":3}}]},{"id":"main","row":1,"column":2,"style":{"direction":"column","gap":12},"nodes":[{"id":"post","type":"card","style":{"padding":12,"gap":8}},{"id":"photo","parent":"post","type":"image","props":{"alt":"Photo","box_2d":[400,200,650,550]},"style":{"width":"100%"}}]}]}
+Keep output compact (~35-65 nodes total covering all substantial regions, key headings, controls, cards, and media; never include "source" fields). Set row (0-based top to bottom) and column (0 = full-width span; 1..4 = parallel desktop columns in the same row, with top-level gridColumns giving 2-4 fractional widths like "1fr 2.5fr 1.4fr"). Within each region list flat nodes only (no nested children arrays); nodes without parent sit at the region root, and parent must reference an earlier section or card ID in that same region.
+Node types and props: heading {text,level:1-6}, text {text}, button {label,variant:"primary"|"secondary"|"ghost",icon?}, input {placeholder,kind:"text"|"search"}, icon {name}, divider {}, section/card {}, image {alt,box_2d:[ymin,xmin,ymax,xmax]} (for visible photos, portraits, avatars, or artwork, include tight normalized 0-1000 Gemini box_2d coordinates [ymin,xmin,ymax,xmax] relative to the ENTIRE input image; give distinct photos/portraits separate box_2d coordinates and never invent URLs). Icon names: ${Schema.ICON_NAMES.join(', ')}. Style keys: hex color, backgroundColor, borderColor; numeric fontSize, fontWeight, padding, paddingX, paddingY, gap, borderRadius, borderWidth, height, minHeight, flexGrow, lineHeight, aspectRatio; width like "100%" or "160px"; direction row/column/grid, gridColumns, alignItems start/center/end/stretch, justify start/center/end/between, responsive stack/keep, textAlign left/center/right, fit cover/contain.
+Preserve functional regions and visible content; for recognizable third-party sites/apps, use an original project name and palette without proprietary logos or browser/OS chrome.`;
 
 function sketchData(body) {
   if (body.imageUrl != null) {
@@ -374,6 +371,24 @@ async function fetchModels(config, { visionOnly = false, availableOnly = false }
   };
 }
 
+function normalizeMessageContent(content) {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .map(part => {
+        if (typeof part === 'string') return part;
+        if (part && typeof part === 'object') {
+          if (typeof part.text === 'string') return part.text;
+          if (part.text && typeof part.text === 'object' && typeof part.text.value === 'string') return part.text.value;
+          if (typeof part.content === 'string') return part.content;
+        }
+        return '';
+      })
+      .join('');
+  }
+  return '';
+}
+
 async function requestChatCompletion(config, modelName, messages, maxTokens = 4000) {
   if (config.cloudflare && modelName !== config.visionModel) {
     throw new RequestError(400, 'Use the configured Cloudflare model.');
@@ -394,7 +409,11 @@ async function requestChatCompletion(config, modelName, messages, maxTokens = 40
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(config.timeoutMs)
     });
-  } catch {
+  } catch (error) {
+    if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
+      const seconds = Math.round(config.timeoutMs / 1000);
+      throw new RequestError(504, `The model provider timed out after ${seconds}s. Try again with a smaller image or Detailed layout off.`);
+    }
     throw new RequestError(502, 'Could not reach the model provider. Try generating again.');
   }
 
@@ -427,9 +446,12 @@ async function requestChatCompletion(config, modelName, messages, maxTokens = 40
   } catch {
     throw new RequestError(502, 'The model provider returned an unreadable response.');
   }
-  const content = payload.choices?.[0]?.message?.content;
-  if (typeof content !== 'string' || !content.trim()) {
+  const content = normalizeMessageContent(payload?.choices?.[0]?.message?.content);
+  if (!content.trim()) {
     throw new RequestError(502, 'The model returned an empty response.');
+  }
+  if (payload?.choices?.[0]?.message) {
+    payload.choices[0].message.content = content;
   }
   return {
     payload,
@@ -442,9 +464,10 @@ async function requestChatCompletion(config, modelName, messages, maxTokens = 40
 async function requestWithFallback(modelChain, run) {
   const warnings = [];
   let lastError;
-  for (const route of modelChain) {
+  for (let i = 0; i < modelChain.length; i += 1) {
+    const route = modelChain[i];
     try {
-      const result = await run(route);
+      const result = await run(route, i, modelChain.length);
       return { ...result, warnings: [...warnings, ...(result.warnings || [])] };
     } catch (error) {
       lastError = error;
@@ -480,80 +503,152 @@ async function analyzeWithVision(config, prompt, image, requestedModel) {
   };
 }
 
-function extractJSON(content) {
-  if (typeof content !== 'string') return null;
-  const cleaned = content.trim().replace(/^```(?:json)?\s*|\s*```$/gi, '').trim();
-  try {
-    return JSON.parse(cleaned);
-  } catch {
-    const start = cleaned.indexOf('{');
-    const end = cleaned.lastIndexOf('}');
-    if (start !== -1 && end > start) {
-      return JSON.parse(cleaned.slice(start, end + 1));
-    }
-    throw new Error('No JSON object found in model response.');
-  }
-}
-
 function parseLayoutPlan(content) {
-  const plan = extractJSON(content);
-  if (!plan || !Array.isArray(plan.regions) || !plan.regions.length || plan.regions.length > 12 ||
-      !Number.isInteger(plan.columns) || plan.columns < 1 || plan.columns > 4 ||
-      typeof plan.layout !== 'string' || !plan.layout.trim()) {
+  const plan = typeof content === 'object' && content !== null && !Array.isArray(content)
+    ? content
+    : extractAndRepairJSON(content);
+  if (!plan || !Array.isArray(plan.regions) || !plan.regions.length) {
     throw new Error('Invalid image layout plan');
   }
-  const ids = new Set();
-  function uniqueId(id) {
-    if (typeof id !== 'string' || !/^[a-z0-9_-]{1,80}$/i.test(id) || ids.has(id)) throw new Error('Invalid layout ID');
-    ids.add(id);
-    return id;
+
+  let columns = Number(plan.columns);
+  if (!Number.isFinite(columns) || columns <= 0) {
+    const gridCount = typeof plan.gridColumns === 'string'
+      ? plan.gridColumns.trim().split(/\s+/).filter(Boolean).length
+      : (Array.isArray(plan.gridColumns) ? plan.gridColumns.length : 0);
+    const maxCol = Math.max(0, ...plan.regions.map(r => Number(r?.column) || 0));
+    columns = gridCount >= 2 && gridCount <= 4 ? gridCount : (maxCol >= 1 && maxCol <= 4 ? maxCol : 1);
   }
-  const regions = plan.regions.map((region, index) => {
-    if (!region || typeof region.description !== 'string' || !region.description.trim()) throw new Error('Invalid region');
-    const row = Number.isInteger(region.row) && region.row >= 0 && region.row <= 20 ? region.row : Math.floor(index / plan.columns);
-    const column = Number.isInteger(region.column) && region.column >= 0 && region.column <= plan.columns
-      ? region.column : (plan.columns === 1 ? 0 : index % plan.columns + 1);
-    return {
-      id: uniqueId(region.id), row, column, description: region.description.slice(0, 4000),
+  columns = Math.max(1, Math.min(4, Math.round(columns)));
+
+  const ids = new Set();
+  let idSeq = 1;
+  function uniqueId(rawId, fallbackPrefix = 'region') {
+    let base = typeof rawId === 'string' ? rawId.trim() : '';
+    if (!/^[a-z0-9_-]{1,80}$/i.test(base)) {
+      base = base
+        .replace(/[^a-z0-9_-]+/gi, '-')
+        .replace(/-{2,}/g, '-')
+        .replace(/^[-_]+|[-_]+$/g, '')
+        .slice(0, 80);
+    }
+    if (!base) {
+      base = `${fallbackPrefix}-${idSeq++}`;
+    }
+    let candidate = base.slice(0, 80);
+    let suffix = 2;
+    while (ids.has(candidate)) {
+      const tag = `-${suffix++}`;
+      candidate = base.slice(0, Math.max(1, 80 - tag.length)) + tag;
+    }
+    ids.add(candidate);
+    return candidate;
+  }
+
+  const regions = [];
+  for (const [index, region] of plan.regions.slice(0, 12).entries()) {
+    if (!region || typeof region !== 'object' || Array.isArray(region)) continue;
+    const rawDesc = [region.description, region.summary, region.title, region.label, region.name, region.id]
+      .find(v => typeof v === 'string' && v.trim());
+    const description = (rawDesc ? rawDesc.trim() : `Visible region ${index + 1}`).slice(0, 4000);
+    const rawRow = Number(region.row);
+    const row = Number.isInteger(rawRow) && rawRow >= 0 && rawRow <= 20
+      ? rawRow
+      : Math.floor(index / columns);
+    const rawCol = Number(region.column);
+    const column = Number.isInteger(rawCol) && rawCol >= 0 && rawCol <= columns
+      ? rawCol
+      : (columns === 1 ? 0 : index % columns + 1);
+    regions.push({
+      id: uniqueId(region.id, 'region'),
+      row,
+      column,
+      description,
       minElements: Math.max(1, Math.min(12, Math.round(Number(region.minElements) || 1)))
-    };
-  });
+    });
+  }
+  if (!regions.length) {
+    throw new Error('Invalid image layout plan');
+  }
+
   const assets = [];
   for (const asset of Array.isArray(plan.assets) ? plan.assets.slice(0, 8) : []) {
-    if (!asset) continue;
-    let crop = asset.crop;
-    if (Array.isArray(asset.box_2d) && asset.box_2d.length === 4) {
-      const [top, left, bottom, right] = asset.box_2d;
-      crop = { x: left, y: top, width: right - left, height: bottom - top };
+    if (!asset || typeof asset !== 'object') continue;
+    let crop = null;
+    if (Array.isArray(asset.box_2d)) {
+      crop = box2dToCrop(asset.box_2d);
+    } else if (asset.crop && Schema.isValidCrop(asset.crop)) {
+      crop = {
+        x: asset.crop.x,
+        y: asset.crop.y,
+        width: asset.crop.width,
+        height: asset.crop.height
+      };
     }
-    if (Schema.isValidCrop(crop)) assets.push({ id: uniqueId(asset.id), alt: String(asset.alt || 'Reference image').slice(0, 200), crop });
+    if (crop && Schema.isValidCrop(crop)) {
+      assets.push({
+        id: uniqueId(asset.id, 'photo'),
+        alt: String(asset.alt || 'Reference image').slice(0, 200),
+        crop
+      });
+    }
   }
-  const gridColumns = typeof plan.gridColumns === 'string' && /^([1-9]\d?(\.\d+)?fr)(\s+([1-9]\d?(\.\d+)?fr))*$/.test(plan.gridColumns) && plan.gridColumns.trim().split(/\s+/).length === plan.columns
-    ? plan.gridColumns : Array(plan.columns).fill('1fr').join(' ');
-  return { kind: plan.kind, columns: plan.columns, gridColumns, layout: plan.layout.slice(0, 3000), regions, assets };
+
+  let gridColumns = Array(columns).fill('1fr').join(' ');
+  if (columns >= 2) {
+    const rawGrid = Array.isArray(plan.gridColumns)
+      ? plan.gridColumns.map(v => (typeof v === 'number' ? `${v}fr` : String(v || ''))).join(' ')
+      : plan.gridColumns;
+    if (typeof rawGrid === 'string' && rawGrid.trim()) {
+      const normalizedGrid = normalizeStyle({ gridColumns: rawGrid }).gridColumns;
+      if (normalizedGrid && normalizedGrid.split(/\s+/).length === columns) {
+        gridColumns = normalizedGrid;
+      }
+    }
+  }
+
+  const layout = typeof plan.layout === 'string' && plan.layout.trim()
+    ? plan.layout.trim().slice(0, 3000)
+    : `${columns}-column layout`;
+  const kind = typeof plan.kind === 'string' && plan.kind.trim()
+    ? plan.kind.trim()
+    : 'interface';
+
+  return { kind, columns, gridColumns, layout, regions, assets };
 }
 
 async function readLayoutPlan(modelChain, prompt, image) {
-  const messages = [
+  const baseMessages = [
     { role: 'system', content: layoutPlanInstructions },
     { role: 'user', content: [{ type: 'text', text: `Map the reference image for this brief: ${prompt}` }, { type: 'image_url', image_url: { url: image } }] }
   ];
   return requestWithFallback(modelChain, async route => {
-    const { payload, model, servedModel, routedVia } = await requestChatCompletion(route.config, route.modelName, messages, 4000);
-    try {
-      return { plan: parseLayoutPlan(payload.choices[0].message.content), model, servedModel, routedVia };
-    } catch {
-      throw new RequestError(422, 'The vision model did not return a usable layout map.');
+    const messages = [...baseMessages];
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const { payload, model, servedModel, routedVia } = await requestChatCompletion(route.config, route.modelName, messages, 4000);
+      const content = payload.choices[0].message.content;
+      try {
+        return {
+          plan: parseLayoutPlan(content),
+          model,
+          servedModel,
+          routedVia,
+          warnings: attempt ? ['Layout map was repaired on retry.'] : []
+        };
+      } catch (err) {
+        if (attempt === 0) {
+          messages.push(
+            { role: 'assistant', content },
+            {
+              role: 'user',
+              content: `Return only a single valid JSON layout map object. Fix: ${err.message || 'Invalid layout map JSON'}. Include kind, columns (1-4), gridColumns, layout, regions (1-12 objects with id, row, column, description, minElements), and assets (each with id, alt, and [ymin,xmin,ymax,xmax] box_2d 0-1000).`
+            }
+          );
+        }
+      }
     }
+    throw new RequestError(422, 'The vision model did not return a usable layout map.');
   });
-}
-
-function normalizeComponentType(type) {
-  if (typeof type !== 'string') return type;
-  const lower = type.toLowerCase();
-  if (Object.hasOwn(Schema.TYPES, lower)) return lower;
-  if (TYPE_ALIASES[lower]) return TYPE_ALIASES[lower];
-  return type;
 }
 
 function pruneEmptyContainers(components) {
@@ -590,29 +685,40 @@ function compileFlatRegion(match, region, nextIdRef) {
   if (!match || !Array.isArray(match.nodes)) {
     return { container: null, errors: [`Region "${region.id}": missing nodes array.`] };
   }
+  const regionStyle = normalizeStyle(match.style);
   const container = {
     id: 'region-' + region.id,
     region: region.id,
     type: 'section',
     props: {},
-    style: { direction: 'column', gap: 10, ...(match.style && typeof match.style === 'object' ? match.style : {}) },
-    source: region.id,
+    style: { direction: 'column', gap: 10, ...regionStyle },
+    source: String(region.id).slice(0, 240),
     children: []
   };
+  const flattened = flattenRegionNodes(match.nodes, { preserveFlatTopIds: true });
+  const referencedAsParent = new Set();
+  for (const n of flattened) {
+    const p = n && (n.parent || n.parentId);
+    if (typeof p === 'string' && p.trim()) referencedAsParent.add(p.trim());
+  }
   const parents = new Map();
   const errors = [];
-  for (const node of match.nodes) {
+  for (const node of flattened) {
     if (!node || typeof node.id !== 'string' || !node.id.trim() || parents.has(node.id) || typeof node.type !== 'string') {
       errors.push(`Region "${region.id}" contains duplicate or invalid flat node IDs.`);
       continue;
     }
-    const type = normalizeComponentType(node.type);
+    const type = normalizeComponentType(node.type, { ...node, _hasFlatChildren: referencedAsParent.has(node.id) });
+    const rawProps = node.props && typeof node.props === 'object' && !Array.isArray(node.props) ? Schema.deepClone(node.props) : {};
+    if (node.box_2d !== undefined && rawProps.box_2d === undefined) {
+      rawProps.box_2d = Schema.deepClone(node.box_2d);
+    }
     const component = {
       id: `${region.id}-node-${++nextIdRef.value}`,
       type,
-      props: node.props && typeof node.props === 'object' && !Array.isArray(node.props) ? Schema.deepClone(node.props) : {},
-      style: node.style && typeof node.style === 'object' && !Array.isArray(node.style) ? Schema.deepClone(node.style) : {},
-      source: node.source || `${region.id} reference content`
+      props: rawProps,
+      style: normalizeStyle(node.style),
+      source: (typeof node.source === 'string' && node.source.trim() ? node.source.trim() : `${region.id} reference content`).slice(0, 240)
     };
     if (Schema.isContainer(type)) component.children = [];
     const parent = node.parent || node.parentId;
@@ -633,8 +739,10 @@ function compileFlatRegion(match, region, nextIdRef) {
 }
 
 function assembleDetailedDesign(meta, plan, regionContainers) {
-  const design = Schema.createDesign(typeof meta?.name === 'string' && meta.name.trim() ? meta.name : 'Generated interface');
-  const pageStyle = meta?.pageStyle && typeof meta.pageStyle === 'object' && !Array.isArray(meta.pageStyle) ? meta.pageStyle : {};
+  const design = Schema.createDesign(typeof meta?.name === 'string' && meta.name.trim() ? meta.name.trim() : 'Generated interface');
+  const pageStyle = meta?.pageStyle && typeof meta.pageStyle === 'object' && !Array.isArray(meta.pageStyle)
+    ? normalizeStyle(meta.pageStyle)
+    : {};
   const root = { id: 'page', type: 'section', props: {}, style: { padding: 12, gap: 14, ...pageStyle, direction: 'column' }, source: 'Reference screen', children: [] };
   const rows = new Map();
   for (const region of plan.regions) {
@@ -650,11 +758,25 @@ function assembleDetailedDesign(meta, plan, regionContainers) {
     const slots = [...columns].filter(([column]) => column > 0).sort((a, b) => a[0] - b[0]);
     if (slots.length === 1) root.children.push(...slots[0][1]);
     if (slots.length > 1) {
-      const weights = plan.gridColumns.split(/\s+/);
+      const weights = (plan.gridColumns || '').split(/\s+/);
+      const rawGridColumns = slots.map(([column]) => weights[column - 1] || '1fr').join(' ');
+      const gridColumns = normalizeStyle({ gridColumns: rawGridColumns }).gridColumns || slots.map(() => '1fr').join(' ');
       root.children.push({
         id: `row-${row}`, type: 'section', props: {}, source: `Reference row ${row}`,
-        style: { direction: 'grid', gridColumns: slots.map(([column]) => weights[column - 1] || '1fr').join(' '), gap: 12, alignItems: 'start' },
-        children: slots.map(([column, children]) => ({ id: `row-${row}-col-${column}`, type: 'section', props: {}, source: `Reference column ${column}`, style: { direction: 'column', gap: 10 }, children }))
+        style: { direction: 'grid', gridColumns, gap: 12, alignItems: 'start' },
+        children: slots.map(([column, children]) => ({
+          id: `row-${row}-col-${column}`,
+          type: 'section',
+          props: {},
+          source: `Reference column ${column}`,
+          style: { direction: 'column', gap: 10 },
+          children: children.map(container => {
+            if (container?.style && container.style.width !== undefined) {
+              delete container.style.width;
+            }
+            return container;
+          })
+        }))
       });
     }
   }
@@ -674,11 +796,12 @@ function validateRegionCandidate(container, region, image, plan) {
     errors.push(`Region "${region.id}" has no visible elements.`);
   }
   const leaves = countVisibleLeaves(cleanContainer);
+  const schemaValid = schemaResult.errors.length === 0 && cleanContainer.children.length > 0 && leaves.size >= 1;
   if (leaves.size < region.minElements) {
     errors.push(`Region "${region.id}" needs ${region.minElements} visible elements (got ${leaves.size}).`);
   }
   const assetIds = collectAssetIds(cleanContainer);
-  return { valid: errors.length === 0, container: cleanContainer, errors, leafCount: leaves.size, assetIds };
+  return { valid: errors.length === 0, schemaValid, container: cleanContainer, errors, leafCount: leaves.size, assetIds };
 }
 
 function compileDetailedDesign(raw, plan) {
@@ -696,14 +819,14 @@ function compileDetailedDesign(raw, plan) {
   return assembleDetailedDesign({ name: raw.name, pageStyle: raw.pageStyle }, plan, regionContainers);
 }
 
-function mergeDetailedRegions(raw, plan, image, validRegions, meta, nextIdRef) {
+function mergeDetailedRegions(raw, plan, image, validRegions, meta, nextIdRef, bestEffortRegions) {
   const regionErrors = new Map();
   if (!raw || !Array.isArray(raw.regions)) {
     return { ok: false, regionErrors, error: 'Return a name and regions array using the flat node format.' };
   }
   if (!meta.name && typeof raw.name === 'string' && raw.name.trim()) meta.name = raw.name.trim();
   if (!meta.pageStyle && raw.pageStyle && typeof raw.pageStyle === 'object' && !Array.isArray(raw.pageStyle)) {
-    meta.pageStyle = raw.pageStyle;
+    meta.pageStyle = normalizeStyle(raw.pageStyle);
   }
 
   for (const region of plan.regions) {
@@ -716,6 +839,14 @@ function mergeDetailedRegions(raw, plan, image, validRegions, meta, nextIdRef) {
     }
     const check = validateRegionCandidate(container, region, image, plan);
     if (!check.valid) {
+      if (bestEffortRegions && check.schemaValid) {
+        const prevBest = bestEffortRegions.get(region.id);
+        const prevLeaves = prevBest ? countVisibleLeaves(prevBest).size : 0;
+        const prevAssets = prevBest ? collectAssetIds(prevBest).size : 0;
+        if (!prevBest || check.assetIds.size > prevAssets || (check.assetIds.size === prevAssets && check.leafCount > prevLeaves)) {
+          bestEffortRegions.set(region.id, check.container);
+        }
+      }
       if (!validRegions.has(region.id)) regionErrors.set(region.id, check.errors);
       continue;
     }
@@ -746,178 +877,266 @@ function buildRepairState(plan, validRegions, regionErrors) {
   return { missingRegions, missingAssets };
 }
 
+function hasUnusedImageNode(component) {
+  if (!component || typeof component !== 'object') return false;
+  if (component.type === 'image' && !component.props?.assetId) return true;
+  return (component.children || []).some(hasUnusedImageNode);
+}
+
+function selectTargetRegionForAsset(asset, plan, validRegions) {
+  const altTokens = String(asset.alt || '')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(w => w.length >= 3);
+  const altIsAvatar = /\b(avatar|portrait|headshot|profile|person|user|author)\b/i.test(asset.alt || '');
+  const altIsPhoto = /\b(photo|post|banner|feed|media|illustration|artwork|image|card)\b/i.test(asset.alt || '');
+  const crop = asset.crop;
+  const xCenter = crop ? crop.x + crop.width / 2 : null;
+  const yCenter = crop ? crop.y + crop.height / 2 : null;
+
+  let bestRegion = plan.regions[0];
+  let bestScore = -Infinity;
+
+  for (const region of plan.regions) {
+    let score = 0;
+    const idLower = String(region.id || '').toLowerCase();
+    const descLower = String(region.description || '').toLowerCase();
+    const existing = validRegions.get(region.id);
+
+    if (existing && hasUnusedImageNode(existing)) score += 6;
+    for (const token of altTokens) {
+      if (idLower.includes(token) || descLower.includes(token)) score += 4;
+    }
+    if (/\b(photo|image|picture|portrait|avatar|media|illustration|banner|thumbnail|post)\b/.test(descLower)) {
+      score += 3;
+    }
+    if (/^(main|feed|content|post|posts|timeline|body|center|hero|gallery|media|article|card)/.test(idLower)) {
+      score += altIsPhoto ? 5 : 3;
+    } else if (/^(side|sidebar|profile|left|updates|news|right|aside)/.test(idLower)) {
+      score += altIsAvatar ? 5 : 1;
+    } else if (/^(header|nav|navbar|topbar|footer)/.test(idLower)) {
+      score -= 2;
+    }
+    if (plan.columns >= 2 && xCenter !== null) {
+      const colWidth = 1000 / plan.columns;
+      if (yCenter !== null && yCenter < 140 && region.row === 0) score += 1;
+      if (region.column > 0) {
+        const minX = (region.column - 1) * colWidth;
+        const maxX = region.column * colWidth;
+        if (xCenter >= minX && xCenter <= maxX) score += 2;
+      }
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestRegion = region;
+    }
+  }
+  return bestRegion ? bestRegion.id : null;
+}
+
 function buildRepairPrompt(description, plan, validRegions, missingRegions, missingAssets) {
-  const retainedIds = [...validRegions.keys()];
+  const missingRegionIds = missingRegions.map(item => item.region.id);
+  const assetTargetMap = new Map();
+  const assetTargetIds = [];
+
+  if (missingAssets.length && !missingRegionIds.length) {
+    for (const asset of missingAssets) {
+      const targetId = selectTargetRegionForAsset(asset, plan, validRegions);
+      if (targetId) {
+        assetTargetMap.set(asset.id, targetId);
+        if (!assetTargetIds.includes(targetId)) assetTargetIds.push(targetId);
+      }
+    }
+  } else if (missingAssets.length) {
+    for (const asset of missingAssets) {
+      const targetId = selectTargetRegionForAsset(asset, plan, validRegions);
+      if (targetId && !missingRegionIds.includes(targetId)) {
+        assetTargetMap.set(asset.id, targetId);
+        if (!assetTargetIds.includes(targetId)) assetTargetIds.push(targetId);
+      }
+    }
+  }
+
+  const allTargetIds = [...new Set([...missingRegionIds, ...assetTargetIds])];
+  const fallbackTargets = allTargetIds.length ? allTargetIds : plan.regions.map(region => region.id);
+  const targetSet = new Set(fallbackTargets);
+  const retainedIds = [...validRegions.keys()].filter(id => !targetSet.has(id));
+
   const repairLines = [];
   for (const item of missingRegions) {
     repairLines.push(`- Region "${item.region.id}" (minElements ${item.region.minElements}): ${item.errors.join(' ')} Content: ${item.region.description}`);
   }
-  if (missingAssets.length) {
-    for (const asset of missingAssets) {
-      repairLines.push(`- Missing asset "${asset.id}" (${asset.alt}): include an image node {"type":"image","props":{"assetId":"${asset.id}","alt":"${asset.alt}"},"style":{"width":"100%"}} in the appropriate region.`);
+  for (const targetId of assetTargetIds) {
+    const region = plan.regions.find(r => r.id === targetId);
+    if (region && !missingRegionIds.includes(targetId)) {
+      repairLines.push(`- Region "${region.id}" (minElements ${region.minElements}): regenerate this region with its existing content plus the missing image asset(s) listed below. Content: ${region.description}`);
     }
   }
-  const targetRegionIds = missingRegions.map(item => item.region.id);
-  const allTargetIds = targetRegionIds.length ? targetRegionIds : plan.regions.map(region => region.id);
+  if (missingAssets.length) {
+    for (const asset of missingAssets) {
+      const targetId = assetTargetMap.get(asset.id);
+      const locationHint = targetId ? `inside region "${targetId}"` : 'in the appropriate region';
+      repairLines.push(`- Missing asset "${asset.id}" (${asset.alt}): include an image node {"type":"image","props":{"assetId":"${asset.id}","alt":"${asset.alt}"},"style":{"width":"100%"}} ${locationHint}.`);
+    }
+  }
+
   return `${description}
 
 Repair the following parts of the interface using the verified layout map and image.
 Return a single JSON object in the flat format: {"regions":[{"id":"exact-region-id","style":{"direction":"column","gap":10},"nodes":[...]}]}.
-Generate ONLY these region(s): ${allTargetIds.join(', ')}.
+Generate ONLY these region(s): ${fallbackTargets.join(', ')}.
 ${retainedIds.length ? `Already validated and retained (do not repeat): ${retainedIds.join(', ')}.` : ''}
 Issues to fix:
 ${repairLines.join('\n')}
 Each requested region must meet its minElements count with real visible elements, no empty containers, and valid parent references.`;
 }
 
-const TYPE_ALIASES = {
-  view: 'section',
-  container: 'section',
-  box: 'section',
-  div: 'section',
-  header: 'section',
-  footer: 'section',
-  main: 'section',
-  row: 'section',
-  column: 'section',
-  stack: 'section',
-  nav: 'section',
-  form: 'section',
-  title: 'heading',
-  h1: 'heading',
-  h2: 'heading',
-  h3: 'heading',
-  paragraph: 'text',
-  label: 'text',
-  span: 'text',
-  p: 'text',
-  subtitle: 'text',
-  caption: 'text',
-  btn: 'button',
-  cta: 'button',
-  link: 'button',
-  img: 'image',
-  photo: 'image',
-  picture: 'image'
-};
+function captureInvalidNonArrayChildren(raw) {
+  const invalid = [];
+  const components = raw?.screen?.components;
+  if (!Array.isArray(components)) return invalid;
+  function walk(list, pathPrefix, depth) {
+    if (!Array.isArray(list) || depth > 24) return;
+    for (let i = 0; i < list.length; i += 1) {
+      const node = list[i];
+      if (!node || typeof node !== 'object' || Array.isArray(node)) continue;
+      const currentPath = [...pathPrefix, i];
+      if (node.children !== undefined && node.children !== null && !Array.isArray(node.children) && !Array.isArray(node.nodes)) {
+        invalid.push({ path: currentPath, value: node.children });
+      } else if (Array.isArray(node.children)) {
+        walk(node.children, currentPath, depth + 1);
+      }
+    }
+  }
+  walk(components, [], 0);
+  return invalid;
+}
 
-const HEX_COLOR_RE = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i;
+function restoreInvalidNonArrayChildren(doc, invalid) {
+  if (!invalid.length || !Array.isArray(doc?.screen?.components)) return;
+  for (const item of invalid) {
+    let list = doc.screen.components;
+    let target = null;
+    for (let j = 0; j < item.path.length; j += 1) {
+      const idx = item.path[j];
+      if (!Array.isArray(list) || !list[idx]) {
+        target = null;
+        break;
+      }
+      target = list[idx];
+      list = target.children;
+    }
+    if (target && Schema.isContainer(target.type)) {
+      target.children = item.value;
+    }
+  }
+}
 
 function sanitizeDesign(design, image, plan) {
   if (!design || typeof design !== 'object' || Array.isArray(design)) return design;
-  const now = new Date().toISOString();
-  if (!design.meta || typeof design.meta !== 'object') {
-    design.meta = { name: 'Generated Design', schemaVersion: '1.0', createdAt: now, updatedAt: now };
-  } else {
-    design.meta.name = design.meta.name || 'Generated Design';
-    design.meta.schemaVersion = design.meta.schemaVersion || '1.0';
-    design.meta.createdAt = design.meta.createdAt || now;
-    design.meta.updatedAt = design.meta.updatedAt || now;
-  }
-  if (!design.screen || typeof design.screen !== 'object') return design;
-  design.screen.id = typeof design.screen.id === 'string' && design.screen.id.trim() ? design.screen.id : 's1';
-  if (!Array.isArray(design.screen.components)) return design;
+  const invalidChildren = captureInvalidNonArrayChildren(design);
+  const normalized = normalizeDesignPayload(design, plan);
+  restoreInvalidNonArrayChildren(normalized, invalidChildren);
 
-  const usedIds = new Set();
-  let seq = 1;
-  function uniqueId(raw) {
-    let id = (typeof raw === 'string' && raw.trim()) ? raw.trim() : `c${seq++}`;
-    while (usedIds.has(id)) id = `c${seq++}`;
-    usedIds.add(id);
-    return id;
-  }
-
-  function cleanStyle(rawStyle) {
-    const out = {};
-    if (!rawStyle || typeof rawStyle !== 'object' || Array.isArray(rawStyle)) return out;
-    if (rawStyle.flexDirection === 'row' || rawStyle.flexDirection === 'column') {
-      out.direction = rawStyle.flexDirection;
-    }
-    for (const [k, v] of Object.entries(rawStyle)) {
-      const spec = Schema.STYLE_SPECS[k];
-      if (!spec || v == null || v === '') continue;
-      if (spec.type === 'color') {
-        if (typeof v === 'string' && HEX_COLOR_RE.test(v.trim())) out[k] = v.trim();
-        continue;
-      }
-      if (spec.type === 'number') {
-        const num = typeof v === 'string' ? parseFloat(v) : v;
-        if (typeof num === 'number' && Number.isFinite(num)) {
-          out[k] = Math.min(spec.max, Math.max(spec.min, num));
+  if (image && normalized?.screen?.components) {
+    (function fillMissingSources(list, depth) {
+      if (!Array.isArray(list) || depth > 24) return;
+      for (const node of list) {
+        if (!node || typeof node !== 'object') continue;
+        if (typeof node.source !== 'string' || !node.source.trim()) {
+          node.source = `inferred from sketch (${node.type || 'element'})`.slice(0, 240);
         }
-        continue;
+        if (Array.isArray(node.children)) fillMissingSources(node.children, depth + 1);
       }
-      if (typeof v === 'string' && (!spec.enum || spec.enum.includes(v))) out[k] = v;
+    })(normalized.screen.components, 0);
+  }
+  return normalized;
+}
+
+function placeUnassignedAssetsAndValidateSalvage(design, image, plan) {
+  if (!design || !Schema.validateDesign(design).valid || !design.screen?.components?.length) return null;
+
+  const placedAssetIds = new Set();
+  const unusedImageNodes = [];
+  (function scanImages(list) {
+    for (const node of list || []) {
+      if (!node || typeof node !== 'object') continue;
+      if (node.type === 'image') {
+        if (node.props?.assetId) placedAssetIds.add(node.props.assetId);
+        else if (!node.props?.crop) unusedImageNodes.push(node);
+      }
+      if (Array.isArray(node.children)) scanImages(node.children);
     }
-    return out;
+  })(design.screen.components);
+
+  const unplacedAssets = (plan.assets || []).filter(asset => !placedAssetIds.has(asset.id));
+  let matchedCount = 0;
+  for (const asset of unplacedAssets) {
+    const targetNode = unusedImageNodes.shift();
+    if (!targetNode) break;
+    targetNode.props = {
+      ...(targetNode.props || {}),
+      src: '',
+      alt: String(asset.alt || targetNode.props?.alt || 'Image').slice(0, 200),
+      assetId: asset.id,
+      crop: asset.crop
+    };
+    placedAssetIds.add(asset.id);
+    matchedCount += 1;
   }
 
-  function cleanNode(node) {
-    if (!node || typeof node !== 'object') return node;
-    node.id = uniqueId(node.id);
-    if (typeof node.type === 'string') {
-      const lower = node.type.toLowerCase();
-      if (Object.hasOwn(Schema.TYPES, lower)) node.type = lower;
-      else if (TYPE_ALIASES[lower]) node.type = TYPE_ALIASES[lower];
+  const droppedAssets = (plan.assets || []).filter(asset => !placedAssetIds.has(asset.id));
+  const allNodes = [];
+  (function collect(list) {
+    for (const comp of list || []) {
+      if (!comp || typeof comp !== 'object') continue;
+      allNodes.push(comp);
+      if (Array.isArray(comp.children)) collect(comp.children);
     }
-    if (plan && !node.region && plan.regions.some(region => region.id === node.id)) node.region = node.id;
-    if (!node.props || typeof node.props !== 'object' || Array.isArray(node.props)) node.props = {};
-    node.style = cleanStyle(node.style);
-    if (Schema.isContainer(node.type) && node.style.gridColumns) node.style.direction = 'grid';
+  })(design.screen.components);
 
-    if (node.type === 'heading') {
-      if (!node.props.text && typeof node.props.label === 'string') node.props.text = node.props.label;
-      if (!node.props.text) node.props.text = 'Heading';
-      const lvl = Number(node.props.level);
-      node.props.level = Number.isFinite(lvl) ? Math.min(6, Math.max(1, Math.round(lvl))) : 2;
-    } else if (node.type === 'text') {
-      if (!node.props.text && typeof node.props.label === 'string') node.props.text = node.props.label;
-      if (!node.props.text) node.props.text = 'Text';
-    } else if (node.type === 'button') {
-      if (!node.props.label && typeof node.props.text === 'string') node.props.label = node.props.text;
-      if (!node.props.label) node.props.label = 'Button';
-      if (!['primary', 'secondary', 'ghost'].includes(node.props.variant)) node.props.variant = 'primary';
-      if (node.props.icon && !Schema.ICON_NAMES.includes(node.props.icon)) delete node.props.icon;
-    } else if (node.type === 'input') {
-      if (typeof node.props.placeholder !== 'string') node.props.placeholder = 'Enter text';
-      if (!['text', 'search'].includes(node.props.kind)) node.props.kind = 'text';
-    } else if (node.type === 'icon') {
-      if (!Schema.ICON_NAMES.includes(node.props.name)) node.props.name = 'plus';
-    } else if (node.type === 'divider') {
-      node.props = {};
-    } else if (node.type === 'image') {
-      if (typeof node.props.src !== 'string' || !/^(https?:\/\/|data:image\/)/.test(node.props.src)) {
-        node.props.src = '';
-      }
-      if (typeof node.props.alt !== 'string') node.props.alt = 'Image';
-      const asset = plan?.assets.find(item => item.id === node.props.assetId);
-      if (asset) {
-        node.props.crop = asset.crop;
-        node.props.src = '';
-        node.props.alt = asset.alt;
-      } else if (plan) {
-        delete node.props.crop;
-      }
-    } else if (node.type === 'section' || node.type === 'card') {
-      node.props = {};
-      if (Array.isArray(node.children)) {
-        node.children = node.children.map(cleanNode);
-      } else if (node.children === undefined) {
-        node.children = [];
-      }
-    }
-
-    if (image && (!node.source || typeof node.source !== 'string' || !node.source.trim())) {
-      node.source = `inferred from sketch (${node.type || 'element'})`;
-    }
-    if (Array.isArray(node.children) && node.type !== 'section' && node.type !== 'card') {
-      delete node.children;
-    }
-    return node;
+  let loweredMinElements = false;
+  for (const region of plan.regions) {
+    const leaves = new Set(
+      allNodes
+        .filter(component => component.region === region.id)
+        .flatMap(component => [...countVisibleLeaves(component)])
+    );
+    if (leaves.size < 1) return null;
+    if (leaves.size < region.minElements) loweredMinElements = true;
   }
 
-  design.screen.components = design.screen.components.map(cleanNode);
-  return design;
+  const salvagedPlan = {
+    ...plan,
+    regions: plan.regions.map(r => ({ ...r, minElements: 1 })),
+    assets: (plan.assets || []).filter(asset => placedAssetIds.has(asset.id))
+  };
+  const errs = modelErrors(design, image, salvagedPlan);
+  if (errs.length) return null;
+
+  const warnings = [];
+  if (loweredMinElements) {
+    warnings.push('Final layout was salvaged with fewer elements in some regions than planned.');
+  }
+  if (matchedCount > 0 || droppedAssets.length > 0) {
+    warnings.push('Unreferenced Stage-1 assets were adjusted or omitted on final salvage.');
+  }
+  if (!warnings.length) {
+    warnings.push('Model output was salvaged on the final attempt.');
+  }
+  return { design, warnings };
+}
+
+function salvageDetailedDesign(plan, validRegions, bestEffortRegions, pageMeta, image) {
+  const salvagedRegions = new Map();
+  for (const region of plan.regions) {
+    const candidate = validRegions.get(region.id) || bestEffortRegions.get(region.id);
+    if (!candidate) return null;
+    salvagedRegions.set(region.id, candidate);
+  }
+  const assembled = assembleDetailedDesign(pageMeta, plan, salvagedRegions);
+  const design = sanitizeDesign(assembled, image, plan);
+  return placeUnassignedAssetsAndValidateSalvage(design, image, plan);
 }
 
 async function generateWithModel(config, prompt, image, options = {}) {
@@ -940,12 +1159,14 @@ async function generateWithModel(config, prompt, image, options = {}) {
   ];
 
   const validRegions = new Map();
+  const bestEffortRegions = new Map();
   const pageMeta = {};
   const lastRegionErrors = new Map();
   const nextIdRef = { value: 0 };
   let repairedAcrossAttempts = false;
 
-  const generated = await requestWithFallback(modelChain, async route => {
+  const generated = await requestWithFallback(modelChain, async (route, routeIndex, totalRoutes) => {
+    const isFinalRoute = routeIndex === totalRoutes - 1;
     let messages = plan && validRegions.size > 0
       ? (() => {
         const { missingRegions, missingAssets } = buildRepairState(plan, validRegions, lastRegionErrors);
@@ -956,21 +1177,28 @@ async function generateWithModel(config, prompt, image, options = {}) {
       })()
       : [...initialMessages];
     for (let attempt = 0; attempt < 2; attempt += 1) {
+      const maxTokens = !plan && route.config.cloudflare
+        ? Math.min(route.config.maxTokens, 3200)
+        : route.config.maxTokens;
       const { payload, model, servedModel, routedVia } = await requestChatCompletion(
-        route.config, route.modelName, messages, route.config.maxTokens
+        route.config, route.modelName, messages, maxTokens
       );
       const content = payload.choices[0].message.content;
       let design;
       let errors;
       let raw = null;
       try {
-        raw = extractJSON(content);
+        raw = extractAndRepairJSON(content);
       } catch (error) {
         errors = [error instanceof SyntaxError ? 'The response must be valid JSON.' : error.message || 'The response must be a JSON design document.'];
       }
 
+      if (raw && plan) {
+        raw = repairDetailedPayload(raw, plan);
+      }
+
       if (raw && plan && Array.isArray(raw.regions) && !raw.screen) {
-        const merged = mergeDetailedRegions(raw, plan, image, validRegions, pageMeta, nextIdRef);
+        const merged = mergeDetailedRegions(raw, plan, image, validRegions, pageMeta, nextIdRef, bestEffortRegions);
         if (!merged.ok) {
           errors = [merged.error];
         } else {
@@ -1008,12 +1236,13 @@ async function generateWithModel(config, prompt, image, options = {}) {
                 ]
               }
             ];
+            continue;
           }
-          continue;
         }
       } else if (raw) {
         try {
-          design = sanitizeDesign(plan ? compileDetailedDesign(raw, plan) : raw, image, plan);
+          const compiled = plan ? compileDetailedDesign(raw, plan) : raw;
+          design = sanitizeDesign(compiled, image, plan || null);
           errors = modelErrors(design, image, plan);
         } catch (error) {
           errors = [error instanceof SyntaxError ? 'The response must be valid JSON.' : error.message || 'The response must be a JSON design document.'];
@@ -1030,6 +1259,22 @@ async function generateWithModel(config, prompt, image, options = {}) {
           usedVision: useVision,
           warnings: attempt ? ['Model output was corrected and validated on retry.'] : []
         };
+      }
+
+      if (plan && isFinalRoute && attempt === 1) {
+        const salvaged = salvageDetailedDesign(plan, validRegions, bestEffortRegions, pageMeta, image)
+          || (design ? placeUnassignedAssetsAndValidateSalvage(design, image, plan) : null);
+        if (salvaged) {
+          salvaged.design.meta.generatedFrom = image ? 'sketch' : 'prompt';
+          return {
+            design: salvaged.design,
+            model,
+            servedModel,
+            routedVia,
+            usedVision: useVision,
+            warnings: salvaged.warnings
+          };
+        }
       }
 
       if (attempt === 0) {
