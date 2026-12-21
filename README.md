@@ -29,6 +29,55 @@ Cloudflare takes precedence over the desktop gateway. The default model is Gemma
 
 To allow Groq to receive prompts and images when Cloudflare fails, set `GROQ_API_KEY` and `CLOUDFLARE_GROQ_FALLBACK=true`. With both Cloudflare fields blank and only a Groq key configured, Groq runs directly. To use the offline sample, leave all provider credentials and URLs unset.
 
+## Local `gemini-web2api` (Gemini Web proxy)
+
+For local Gemini vision access without API token billing, ScreenCoder works with [`Sophomoresty/gemini-web2api`](https://github.com/Sophomoresty/gemini-web2api) over its OpenAI-compatible endpoint (`http://127.0.0.1:8081/v1`). Keep cookies and `config.json` **outside Git** with `chmod 600`.
+
+1. **Clone and install `httpx`:**
+   ```sh
+   git clone --depth 1 https://github.com/Sophomoresty/gemini-web2api.git ../gemini-web2api
+   pip install httpx
+   ```
+2. **Create `../gemini-web2api/cookie.json`** (placeholder values only — export your real cookies from `gemini.google.com` DevTools → Application → Cookies):
+   ```json
+   {
+     "cookie": "SID=...; HSID=...; SSID=...; APISID=...; SAPISID=...; __Secure-1PSID=...; __Secure-1PSIDTS=...",
+     "sapisid": "..."
+   }
+   ```
+3. **Create `../gemini-web2api/config.json`:**
+   ```json
+   {
+     "port": 8081,
+     "host": "127.0.0.1",
+     "cookie_file": "./cookie.json",
+     "auth_user": "0",
+     "xsrf_token": "SNlM0e-value-from-gemini-page-source",
+     "gemini_bl": "boq_gemini-web-uiserver_YYYYMMDD.xx_p0",
+     "api_keys": [],
+     "log_requests": true,
+     "temporary_chats": true
+   }
+   ```
+   Match `auth_user` to the `/u/<index>/` part of your Gemini browser URL (if any), and set `chmod 600 cookie.json config.json`.
+4. **Apply multimodal fixes if image calls return `content: null` or `BardErrorInfo 1003`:**
+   - In `gemini_web2api/multimodal.py`: fetch tokens from `/u/{auth_user}/app` and send `X-Goog-AuthUser` on both Scotty upload steps.
+   - In `gemini_web2api.py`: format uploaded attachments as `[[ref, 1, None, mime], filename]` instead of `[[None, None, ref]]` in both `gemini_stream_generate` and `gemini_stream_generate_iter`.
+5. **Start the proxy and point ScreenCoder's `.env` at it** (remove/comment out `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`, since Cloudflare takes precedence):
+   ```sh
+   cd ../gemini-web2api && python3 gemini_web2api.py
+   ```
+   ```sh
+   FREELLM_BASE_URL=http://127.0.0.1:8081/v1
+   FREELLM_API_KEY=none
+   FREELLM_TEXT_MODEL=gemini-3.6-flash
+   FREELLM_VISION_MODEL=gemini-3.6-flash
+   FREELLM_VISION_FALLBACKS=gemini-3.7-flash,gemini-3.5-flash-thinking
+   FREELLM_TIMEOUT_MS=120000
+   FREELLM_MAX_TOKENS=8000
+   FREELLM_GROQ_FALLBACK=false
+   ```
+
 ## Alternative providers (FreeLLMAPI / Groq)
 
 The server accepts FreeLLMAPI, Groq, or any OpenAI-compatible Chat Completions endpoint. Copy `.env.example` to `.env` (or export variables in your shell / hosting provider). The sample and offline editor still work without an AI provider.
